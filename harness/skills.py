@@ -30,11 +30,9 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from .tools import Tool, make_tool
-from .workspace import FolderWorkspace
+from .workspace import FolderWorkspace, READ_RESULT_CHARS
 
 _NAME_RE = re.compile(r"^[a-zA-Z0-9-]{1,64}$")
-MAX_LIBRARY_LIST_ITEMS = 1500
-MAX_LIBRARY_READ_CHARS = 12000
 
 
 class SkillError(Exception):
@@ -263,7 +261,8 @@ def _build_library_tools(skill: Skill) -> list[Tool]:
     )
     return [
         make_tool(ws.list_files, name=skill.library_list_tool, description=list_desc),
-        make_tool(ws.read_file, name=skill.library_read_tool, description=read_desc),
+        make_tool(ws.read_file, name=skill.library_read_tool, description=read_desc,
+                  max_result_chars=READ_RESULT_CHARS),
     ]
 
 

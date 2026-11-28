@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import random
 import time
+from urllib.parse import urlsplit
 
 try:
-    from openai import OpenAI as _OpenAIClient
+    from openai import OpenAI as _OpenAIClient, DefaultHttpxClient
 except Exception:  # openai 未安装时保持可 import（构建 client 时才报错）
     _OpenAIClient = None  # type: ignore[assignment,misc]
 
@@ -24,11 +25,16 @@ from .tools import Tool
 def build_client(config: HarnessConfig) -> "_OpenAIClient":
     if _OpenAIClient is None:
         raise RuntimeError("未安装 openai 包，请先执行：pip install -r requirements.txt")
+    extra = {}
+    if urlsplit(config.base_url).hostname in ("localhost", "127.0.0.1", "::1"):
+        # 本地模型服务须直连回环地址，避免桌面进程继承代理后被转发并返回 502。
+        extra["http_client"] = DefaultHttpxClient(trust_env=False)
     return _OpenAIClient(
         base_url=config.base_url,
         api_key=config.api_key,
         timeout=config.request_timeout,
         max_retries=2,
+        **extra,
     )
 
 

@@ -9,6 +9,7 @@
 #       保证 research-assistant / galaxy-ui 技能开箱即用。
 
 import os
+import ssl
 
 block_cipher = None
 ROOT = os.path.dirname(os.path.abspath(SPEC))
@@ -28,6 +29,10 @@ datas = [
     (os.path.join(ROOT, "assets", "assistant_ui.html"), "assets"),
     (os.path.join(ROOT, "assets", "assistant.ico"), "assets"),
 ]
+# 部分 Python 发行版的 ssl 模块依赖附加 PEM；冻结后仍须保留该资源。
+ssl_resource = os.path.join(os.path.dirname(ssl.__file__), "codex-rejected-cas.pem")
+if os.path.isfile(ssl_resource):
+    datas.append((ssl_resource, "."))
 datas += tree("skills", "skills")
 datas += tree("galaxy-main", "galaxy-main")
 

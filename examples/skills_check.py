@@ -121,7 +121,7 @@ def main() -> None:
     print("\n== 5. 激活 ==")
     cfg = HarnessConfig(api_key="sk-dummy")  # 只做离线逻辑，绝不联网
     a = Agent(cfg, tools=[])
-    assert activate_skills(a) == 1
+    assert activate_skills(a) == len(skills)
     assert _has_tool(a, "use_skill") and _has_tool(a, "library_list_galaxy_ui")
     extra = "\n".join(a._extra_system)
     assert "galaxy-ui" in extra and "本机已启用以下技能" in extra
@@ -129,14 +129,14 @@ def main() -> None:
     print("  Agent：已加技能工具 + 清单注入，history 仍为空")
 
     colab = Collaboration(cfg)
-    assert activate_skills(colab) == 1
+    assert activate_skills(colab) == len(skills)
     assert _has_tool(colab.main, "use_skill")
     assert "galaxy-ui" in "\n".join(colab.main._extra_system)
     print("  Collaboration：技能已接到主答模型")
 
     # 6) 再次激活不重复注入
     n_before = len(a._extra_system)
-    assert activate_skills(a) == 1
+    assert activate_skills(a) == len(skills)
     assert len(a._extra_system) == n_before, "重复激活不应重复注入清单"
     print("  重复激活幂等：OK")
 

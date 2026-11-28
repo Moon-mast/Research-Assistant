@@ -84,6 +84,10 @@ class Collaboration:
         """运行期给协作的"主答"模型追加工具（如工作目录文件工具）。"""
         self.main.add_tools(tools)
 
+    def inject_system(self, text: str) -> None:
+        """把技能等运行期说明注入主答，保留审查模型的独立人设。"""
+        self.main.inject_system(text)
+
     # ---------------------------------------------------------- 主流程
     def run(self, user_input: str) -> str:
         """让两模型协作完成一条用户请求，返回最终可交付回答。"""

@@ -75,7 +75,7 @@ def build_pdf_tools(ws) -> list[Tool]:
         return "\n".join(lines)
 
     def pdf_extract(path: str, first_page: int = 1, last_page: int = 0,
-                    max_chars: int = MAX_PDF_CHARS) -> str:
+                    max_chars: int = MAX_PDF_CHARS, page_offset: int = 0) -> str:
         """抽取 PDF 指定页范围的正文文本（自动解压 FlateDecode 流），带页码标记。
 
         Args:
@@ -83,6 +83,7 @@ def build_pdf_tools(ws) -> list[Tool]:
             first_page (int): 起始页（1 开始）。
             last_page (int): 结束页（含）；0 表示到最后一页。
             max_chars (int): 最多返回的字符数，超出截断并提示换页范围续读。
+            page_offset (int): 起始页内的字符偏移（0 开始），超长单页按返回的偏移续读。
         """
         pypdf = _require_pypdf()
         target = resolve(path)
@@ -105,11 +106,13 @@ def build_pdf_tools(ws) -> list[Tool]:
             raise ValueError(f"last_page({last}) 不能小于 first_page({first_page})")
         if max_chars < 500:
             max_chars = MAX_PDF_CHARS
+        max_chars = min(max_chars, MAX_PDF_CHARS)
+        if page_offset < 0:
+            raise ValueError("page_offset 不能小于 0")
 
         parts: list[str] = []
         used = 0
-        truncated = False
-        stop_page = last
+        cursor = None
         for i in range(first_page, last + 1):
             try:
                 t = (reader.pages[i - 1].extract_text() or "").strip()
@@ -118,18 +121,27 @@ def build_pdf_tools(ws) -> list[Tool]:
             if not t:
                 t = ("[第 %d 页无可提取文本——很可能是扫描图片页，"
                      "本环境未装 OCR 引擎，无法识别。]" % i)
-            block = f"———— P{i} ————\n{t}"
-            if used + len(block) > max_chars and parts:
-                truncated = True
-                stop_page = i - 1
+            offset = page_offset if i == first_page else 0
+            if offset > len(t):
+                raise ValueError(f"page_offset 超出第 {i} 页的文本长度 {len(t)}")
+            header = f"———— P{i} ————\n"
+            available = max_chars - used - len(header) - (1 if parts else 0)
+            if available <= 0:
+                cursor = (i, offset)
                 break
+            text = t[offset:offset + available]
+            block = header + text
+            used += len(block) + (1 if parts else 0)
             parts.append(block)
-            used += len(block) + 1
+            if offset + len(text) < len(t):
+                cursor = (i, offset + len(text))
+                break
 
         out = "\n".join(parts)
-        if truncated:
+        if cursor is not None:
             out += (f"\n…[已达 {max_chars} 字符上限，正文未读完。"
-                    f"请用 pdf_extract(path, first_page={stop_page + 1}, last_page={last}) 续读。]")
+                    f"请用 pdf_extract(path, first_page={cursor[0]}, last_page={last}, "
+                    f"page_offset={cursor[1]}) 续读。]")
         return out
 
     return [
@@ -141,6 +153,7 @@ def build_pdf_tools(ws) -> list[Tool]:
         make_tool(
             pdf_extract,
             name="pdf_extract",
-            description="抽取 PDF 指定页范围的正文文本（自动解压 FlateDecode 压缩流），带页码标记；长文档用 first_page/last_page 分次读取。路径必须在工作目录内。",
+            description="抽取 PDF 指定页范围的正文文本，带页码标记；长文档按返回的 first_page/last_page/page_offset 续读。路径必须在工作目录内。",
+            max_result_chars=MAX_PDF_CHARS + 512,
         ),
     ]

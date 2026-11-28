@@ -8,11 +8,11 @@ write_file 只会写入所选目录内（自动创建缺失的子目录），不
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
 
 from .tools import Tool, make_tool
 
 MAX_READ_CHARS = 12000       # 单次读取字符上限，防止模型把大文件全读爆
+READ_RESULT_CHARS = MAX_READ_CHARS + 512  # 为续读提示预留空间，防工具层二次截断
 MAX_LIST_ITEMS = 2000        # 单次列出的条目上限
 
 NO_FOLDER_HINT = (
@@ -96,25 +96,36 @@ class FolderWorkspace:
             return "（空目录）"
         return "\n".join(lines)
 
-    def read_file(self, path: str, max_chars: int = MAX_READ_CHARS) -> str:
+    def read_file(self, path: str, max_chars: int = MAX_READ_CHARS, offset: int = 0) -> str:
         """读取工作目录内一个文本文件的内容。
 
         Args:
             path (str): 文件路径（相对工作目录，或以工作目录为根的绝对路径）。
             max_chars (int): 最多读取的字符数，超出会截断并注明。
+            offset (int): 从第几个字符开始读取（0 开始），续读时使用上次返回的 offset。
         """
         target = self._resolve(path)
         if not target.is_file():
             raise ValueError(f"{path} 不是文件或不存在")
         if max_chars < 1:
             max_chars = MAX_READ_CHARS
+        max_chars = min(max_chars, MAX_READ_CHARS)
+        if offset < 0:
+            raise ValueError("offset 不能小于 0")
         try:
-            data = target.read_bytes()[: max_chars * 4]  # 多取一点字节以对齐字符
-            text = data.decode("utf-8", errors="replace")
+            # 按解码后的字符分页；保留 CRLF，避免续读偏移量变化，也不一次加载整个文件。
+            with target.open("r", encoding="utf-8", errors="replace", newline="") as stream:
+                remaining = offset
+                while remaining:
+                    skipped = stream.read(min(remaining, 65536))
+                    if not skipped:
+                        break
+                    remaining -= len(skipped)
+                text = stream.read(max_chars + 1)
         except OSError as e:
             raise ValueError(f"读取失败：{e}") from None
         if len(text) > max_chars:
-            text = text[:max_chars] + f"\n…[已截断，超过 {max_chars} 字符]"
+            text = text[:max_chars] + f"\n…[正文未读完，请用相同工具和路径、offset={offset + max_chars} 续读。]"
         return text
 
     def write_file(self, path: str, content: str) -> str:
@@ -152,7 +163,8 @@ def build_folder_tools(ws: FolderWorkspace) -> list[Tool]:
         make_tool(
             ws.read_file,
             name="read_file",
-            description="读取所选工作目录内文本文件的内容（UTF-8）。路径必须在该工作目录内。",
+            description="读取所选工作目录内文本文件的内容（UTF-8）。路径必须在该工作目录内；长文件按返回的 offset 续读。",
+            max_result_chars=READ_RESULT_CHARS,
         ),
         make_tool(
             ws.write_file,

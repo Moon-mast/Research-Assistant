@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import itertools
 import json
-import os
-import queue
+import logging
 import sys
 import threading
+import tempfile
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 try:
     import webview
@@ -39,6 +41,13 @@ def _snippet(text, limit=180):
     return t if len(t) <= limit else t[:limit] + "…"
 
 
+def _is_local_endpoint(base_url: str) -> bool:
+    try:
+        return urlsplit(base_url).hostname in ("localhost", "127.0.0.1", "::1")
+    except ValueError:
+        return False
+
+
 class Bridge:
     """暴露给页面 JS 的后端（js_api）。所有方法都可被页面异步调用。"""
 
@@ -50,7 +59,7 @@ class Bridge:
         self.engine = None            # Agent 或 Collaboration
         self.engine_kind = "agent"
         self.ws = None                # FolderWorkspace
-        self.ws_tools = False
+        self._tools_on_engine = None
         self._pending: dict = {}      # uid -> threading.Event
         self._answers: dict = {}      # uid -> (ok, note)
         self._ids = itertools.count(1)
@@ -80,7 +89,9 @@ class Bridge:
         from harness.skills import discover, default_skills_dir
 
         cfg = self.config or HarnessConfig.from_env()
-        self.config = cfg      # 冷启动（.env 接入、未点过设置）也要能实时拉模型
+        with self._lock:
+            if self.engine is None:
+                self._ensure_engine(cfg)
         prov = [
             {"id": p.id, "name": p.name, "base_url": p.base_url, "models": p.models,
              "light": p.light, "note": p.note}
@@ -111,18 +122,18 @@ class Bridge:
     def _ensure_engine(self, cfg=None) -> None:
         """按当前配置构建 Agent / Collaboration，并挂技能 + 文件夹工具。"""
         from harness.config import HarnessConfig
-        from harness.skills import activate_skills, discover, default_skills_dir
+        from harness import Agent, Collaboration
+        from harness.skills import activate_skills
 
         cfg = cfg or self.config or HarnessConfig.from_env()
         self.config = cfg
         if cfg.api_key in ("", "sk-dummy"):
             # 无 key：只允许本地服务（Ollama / 测试用 loopback），补占位 key 以通过 SDK 校验
-            local = ("localhost" in (cfg.base_url or "")) or ("127.0.0.1" in (cfg.base_url or ""))
+            local = _is_local_endpoint(cfg.base_url or "")
             if not local:
                 self.engine = None
                 self.engine_kind = "none"
                 return
-            from dataclasses import replace
             cfg = replace(cfg, api_key="local")
 
         def on_start(name, args):
@@ -137,25 +148,11 @@ class Bridge:
             head = _snippet(result.content if ok else f"[错误] {result}")
             self._emit("sys", f"{'✔' if ok else '✘'} {name} → {head}")
 
-        if cfg.collab_enabled:
-            from harness.team import Collaboration
-            eng = Collaboration(
-                cfg,
-                critic_model=cfg.collab_critic_model,
-                on_tool_start=on_start,
-                on_tool_end=on_end,
-                confirm_handler=self._confirm_handler,
-            )
-            self.engine_kind = "collab"
-        else:
-            from harness.agent import Agent
-            eng = Agent(
-                cfg,
-                on_tool_start=on_start,
-                on_tool_end=on_end,
-                confirm_handler=self._confirm_handler,
-            )
-            self.engine_kind = "agent"
+        engine_type = Collaboration if cfg.collab_enabled else Agent
+        extra = {"critic_model": cfg.collab_critic_model} if cfg.collab_enabled else {}
+        eng = engine_type(cfg, on_tool_start=on_start, on_tool_end=on_end,
+                          confirm_handler=self._confirm_handler, **extra)
+        self.engine_kind = "collab" if cfg.collab_enabled else "agent"
         self.engine = eng
         activate_skills(eng, get_workspace=lambda: self.ws)
         self._attach_folder()      # 无条件挂工具（未选目录时为分离态提示）
@@ -172,6 +169,13 @@ class Bridge:
         p = next((x for x in PROVIDERS if x.id == provider_id), None) if provider_id else None
         base = (base_url or (p.base_url if p else "")).strip()
         key = (api_key or "").strip()
+        current = self.config or HarnessConfig.from_env()
+        # 不回显已保存的密钥；同一端点留空表示保留，换端点不能沿用旧密钥。
+        if not key and base.rstrip("/") == current.base_url.rstrip("/"):
+            key = current.api_key
+        local = _is_local_endpoint(base)
+        if not key and not local:
+            return {"ok": False, "msg": "请填写该端点的 API key（同一端点留空可保留现有密钥）"}
         model = (model or "").strip()
         if not model:
             # 模型版本不固化：留空时优先实时拉取该端点的最新模型列表
@@ -189,7 +193,7 @@ class Bridge:
             return {"ok": False, "msg": "base_url 不能为空；model 可留空（自动取端点最新），拉取失败时才需手填"}
 
         # 直接落内存（本地 Ollama 之类的 key 可为空）
-        cfg = HarnessConfig(base_url=base, api_key=key, model=model,
+        cfg = replace(current, base_url=base, api_key=key, model=model,
                             collab_enabled=bool(collab),
                             collab_critic_model=critic or None)
 
@@ -228,10 +232,9 @@ class Bridge:
                 self.ws = FolderWorkspace(str(path))
             else:
                 self.ws.set_root(str(path))
-        if self.engine is not None and getattr(self, "_tools_on_engine", None) is not id(self.engine):
+        if self.engine is not None and self._tools_on_engine is not self.engine:
             self.engine.add_tools(build_workspace_tools(self.ws))
-            self._tools_on_engine = id(self.engine)
-            self.ws_tools = True
+            self._tools_on_engine = self.engine
 
     def choose_folder(self) -> str:
         """打开系统文件夹选择框；选定后模型获得 list_files/read_file/write_file。"""
@@ -342,6 +345,7 @@ class Bridge:
             ans = self.engine.run(text)
             self._emit("ai", ans or "（模型没有给出文字回答）")
         except Exception as e:  # 网络 / 限流 / 超迭代等
+            logging.exception("生成回答失败")
             self._emit("err", f"[错误] {type(e).__name__}: {e}")
         finally:
             self._set_busy(False)
@@ -379,30 +383,19 @@ class Bridge:
         return "ok"
 
 
-def _avatar_data_uri() -> str:
-    """新版界面自带徽章头像，不再注入图片；保留空实现以兼容调用点。"""
-    return ""
-
-
 def main() -> None:
-    if os.environ.get("WAKA_DEBUG"):
-        import logging
-        logging.basicConfig(level=logging.DEBUG, force=True)
-        print("[dbg] assistant_web.main 开始", flush=True)
+    logging.basicConfig(filename=Path(tempfile.gettempdir()) / "research-assistant.log",
+                        encoding="utf-8", level=logging.ERROR)
     if webview is None:
         raise RuntimeError("未安装 pywebview：" + (str(_WEBVIEW_ERR) or ""))
 
-    html = UI_HTML
-    if not html.is_file():
-        raise RuntimeError(f"缺少界面文件：{html}。请先运行 scripts/build_live_ui.py 生成它。")
-    html_text = html.read_text(encoding="utf-8")
-    if os.environ.get("WAKA_DEBUG"):
-        print("[dbg] html 读取完成，长度", len(html_text), flush=True)
+    if not UI_HTML.is_file():
+        raise RuntimeError(f"缺少界面文件：{UI_HTML}。请恢复 assets/assistant_ui.html。")
 
     bridge = Bridge()
-    win = webview.create_window(
+    webview.create_window(
         "科研小助手 · AI 研究助理",
-        html=html_text,
+        html=UI_HTML.read_text(encoding="utf-8"),
         js_api=bridge,
         width=1120,
         height=780,
@@ -410,51 +403,11 @@ def main() -> None:
         background_color="#fff6ea",
         text_select=True,   # 允许鼠标拖选文字（配合右键菜单复制/粘贴）
     )
-    # 让界面里需要头像的地方拿到图
-    bridge._avatar_uri = _avatar_data_uri()
-    if os.environ.get("WAKA_DEBUG"):
-        print("[dbg] create_window 返回", win, flush=True)
-        import pathlib as _pl
-        try:
-            import clr
-            print("[dbg] clr import ok", flush=True)
-        except Exception as e:
-            print("[dbg] clr import FAIL:", repr(e), flush=True)
-        try:
-            import clr_loader
-            print("[dbg] clr_loader ok", flush=True)
-        except Exception as e:
-            print("[dbg] clr_loader FAIL:", repr(e), flush=True)
-        try:
-            import webview.platforms.winforms as _wf
-            print("[dbg] winforms backend import ok", flush=True)
-        except Exception as e:
-            print("[dbg] winforms import FAIL:", repr(e), flush=True)
-        try:
-            _wv = webview.__file__
-            print("[dbg] webview @", _wv, flush=True)
-            print("[dbg] lib exists:", (_pl.Path(_wv).parent / "lib").exists(), flush=True)
-        except Exception as e:
-            print("[dbg] webview inspect FAIL:", repr(e), flush=True)
-
-    # 启动后把 data uri 注入 JS 全局（页面脚本里用 window.__AVATAR）
-    def _inject_avatar():
-        try:
-            win.evaluate_js("window.__AVATAR=" + json.dumps(bridge._avatar_uri))
-        except Exception:
-            pass
-
     icon = str(ICO) if ICO.is_file() else None
-    try:
-        webview.start(_inject_avatar, gui="edgechromium", icon=icon, debug=False)
-    except Exception as e:
-        if os.environ.get("WAKA_DEBUG"):
-            import traceback
-            traceback.print_exc()
-        raise
-    if os.environ.get("WAKA_DEBUG"):
-        print("[dbg] webview.start 返回（说明窗口被关闭或未创建）", flush=True)
+    webview.start(gui="edgechromium", icon=icon, debug=False)
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     main()

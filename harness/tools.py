@@ -11,13 +11,13 @@ import inspect
 import json
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, Type, Union
+from typing import Any, Callable, Optional, Type, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
 _SAFE_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_MAX_RESULT_CHARS = 4000
 
 
 class ToolError(Exception):
@@ -48,6 +48,7 @@ class Tool:
     timeout: float = field(default=30.0)
     confirm: bool = field(default=False)  # 是否需要用户确认后才执行（写文件等破坏性操作）
     kind: str = field(default="call")     # "call"=普通工具；"ask"=向用户提问(ask_user)
+    max_result_chars: int = field(default=_MAX_RESULT_CHARS)
 
     # ---------- schema ----------
     def openai_schema(self) -> dict:
@@ -81,15 +82,27 @@ class Tool:
             return ToolResult(False, _format_validation_error(e))
 
         kwargs = validated.model_dump()
-        try:
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tool") as pool:
-                future = pool.submit(_call_safe, self.func, kwargs)
-                result = future.result(timeout=self.timeout)
-        except FutureTimeout:
-            return ToolResult(False, f"工具 {self.name} 执行超过 {self.timeout:g}s，已超时中止。")
-        except Exception as e:  # 业务异常
+        # Executor 的上下文退出会等待线程，即使 future.result 已超时。
+        # Python 无法安全杀死线程：只保证及时返回，不宣称已经停止工具。
+        done = threading.Event()
+        outcome: dict = {}
+
+        def execute():
+            try:
+                outcome["result"] = self.func(**kwargs)
+            except BaseException as exc:
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=execute, name=f"tool-{self.name}", daemon=True).start()
+        if not done.wait(self.timeout):
+            return ToolResult(False, f"工具 {self.name} 执行超过 {self.timeout:g}s，已停止等待；"
+                              "后台线程仍可能运行，请勿自动重试有副作用的操作。")
+        if "error" in outcome:
+            e = outcome["error"]
             return ToolResult(False, f"工具 {self.name} 抛出异常：{type(e).__name__}: {e}")
-        return ToolResult(True, _format_result(result))
+        return ToolResult(True, _format_result(outcome["result"], self.max_result_chars))
 
     # ---------- 人类可读 ----------
     def signature_preview(self) -> str:
@@ -99,10 +112,6 @@ class Tool:
         return f"{self.name}({sig})"
 
 
-def _call_safe(func: Callable, kwargs: dict) -> Any:
-    return func(**kwargs)
-
-
 def _format_validation_error(e: ValidationError) -> str:
     parts = []
     for err in e.errors():
@@ -110,9 +119,6 @@ def _format_validation_error(e: ValidationError) -> str:
         msg = err["msg"].replace("Value error, ", "")
         parts.append(f"字段 {loc}: {msg}")
     return "参数校验失败：" + "；".join(parts)
-
-
-_MAX_RESULT_CHARS = 4000
 
 
 def _clip(text: str, limit: int) -> str:
@@ -202,14 +208,14 @@ def _structural_preview(value: Any, limit: int) -> str | None:
     return None
 
 
-def _format_result(value: Any) -> str:
+def _format_result(value: Any, limit: int = _MAX_RESULT_CHARS) -> str:
     """把工具返回值序列化成文本；过长则截断（超长列表/字典先走结构化瘦身）。"""
     if isinstance(value, str):
-        return _clip(value, _MAX_RESULT_CHARS)
+        return _clip(value, limit)
     if isinstance(value, BaseModel):
-        return _clip(value.model_dump_json(), _MAX_RESULT_CHARS)
+        return _clip(value.model_dump_json(), limit)
     if isinstance(value, bytes):
-        return _clip(value.decode("utf-8", errors="replace"), _MAX_RESULT_CHARS)
+        return _clip(value.decode("utf-8", errors="replace"), limit)
     if value is None:
         return "None"
 
@@ -217,12 +223,12 @@ def _format_result(value: Any) -> str:
         text = json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         text = str(value)
-    if len(text) > _MAX_RESULT_CHARS:
+    if len(text) > limit:
         if isinstance(value, (list, dict)):
-            preview = _structural_preview(value, _MAX_RESULT_CHARS)
+            preview = _structural_preview(value, limit)
             if preview:
                 return preview
-    return _clip(text, _MAX_RESULT_CHARS)
+    return _clip(text, limit)
 
 
 # --------------------------------------------------------------------------
@@ -286,6 +292,7 @@ def make_tool(
     description: Optional[str] = None,
     timeout: Optional[float] = None,
     confirm: bool = False,
+    max_result_chars: int = _MAX_RESULT_CHARS,
 ) -> Tool:
     """把任意函数包装成 Tool（不注册）。注解缺省视为 str，默认值 → 可选参数。"""
     if not callable(func):
@@ -305,7 +312,7 @@ def make_tool(
     sig = inspect.signature(func)
     hints: dict[str, Any] = {}
     try:
-        hints = {k: v for k, v in inspect.get_type_hints(func).items() if k != "return"}
+        hints = get_type_hints(func)
     except Exception:  # 个别函数拿不到类型提示时退化为按注解原样
         for p in sig.parameters.values():
             if p.annotation is not inspect.Parameter.empty:
@@ -320,28 +327,15 @@ def make_tool(
         ann = hints.get(pname, p.annotation if p.annotation is not inspect.Parameter.empty else str)
         if ann is inspect.Parameter.empty:
             ann = str
-        has_default = p.default is not inspect.Parameter.empty
-        default = None if p.default is inspect.Parameter.empty else p.default
-        field_desc = param_descs.get(pname)
-        if has_default:
-            if default is None and not _is_optional(ann):
-                ann = Optional[ann]
-            if field_desc:
-                fields[pname] = (ann, Field(default, description=field_desc))
-            else:
-                fields[pname] = (ann, default)
-        else:
-            fields[pname] = (ann, Field(..., description=field_desc) if field_desc else ...)
-
-    if not fields:
-        fields["_dummy"] = (Optional[str], None)  # 无参工具：pydantic 需要至少一个字段
+        default = ... if p.default is inspect.Parameter.empty else p.default
+        if default is None:
+            ann = Optional[ann]
+        fields[pname] = (ann, Field(default, description=param_descs.get(pname)))
 
     model_name = re.sub(r"\W", "_", tool_name) + "__args"
     arg_model = create_model(model_name, __config__=ConfigDict(extra="forbid"), **fields)
 
     schema = arg_model.model_json_schema()
-    if "_dummy" in schema.get("properties", {}):
-        schema["properties"].pop("_dummy")
     params_schema = {"type": "object", "properties": schema.get("properties", {})}
     required = schema.get("required", [])
     if required:
@@ -355,12 +349,8 @@ def make_tool(
         arg_model=arg_model,
         timeout=timeout if timeout is not None else 30.0,
         confirm=confirm,
+        max_result_chars=max_result_chars,
     )
-
-
-def _is_optional(ann: Any) -> bool:
-    origin = getattr(ann, "__origin__", None)
-    return origin is Union and type(None) in getattr(ann, "__args__", ())
 
 
 # --------------------------------------------------------------------------
