@@ -15,10 +15,7 @@ from .research_versions import ResearchVersionsMixin
 from .research_multi import ResearchMultiMixin
 from .research_budget import ResearchBudgetMixin,MAX_PAPERS,MAX_REQUESTS,pack_rows,clip_utf8
 
-SCHEMA = ('输出严格 JSON：{title,sections:[{heading,paragraphs:[{text,origin:"fact或proposal",'
-          'evidence:[{paper_id,block_id,quote}]}],table:{columns:[标题],rows:[{cells:[单元格],evidence:[]}]},code:"可选代码文本"}]}。'
-          '不使用 HTML 或 Markdown 格式代替结构。每个事实段落/表格行必须给对应原文的逐字引句和提供的 paper_id/block_id；'
-          '引句不要省略，不超过1200字。没有证据的事实不要输出。不编造文献、页码、参数、作者或 DOI。')
+SCHEMA = '输出严格 JSON，结构示例：{"title": "成果标题", "sections": [{"heading": "章节标题", "paragraphs": [{"text": "正文", "origin": "fact", "evidence": [{"paper_id": "提供的论文ID", "block_id": "提供的块ID", "quote": "原文逐字引句"}]}], "table": {"columns": ["标题"], "rows": [{"cells": ["单元格"], "evidence": []}]}, "code": ""}]}。origin 只可为 fact 或 proposal；不需要表格时 table=null。不使用 HTML 或 Markdown 格式代替结构。每个事实段落/表格行必须给对应原文的逐字引句和提供的 paper_id/block_id；引句不要省略，不超过1200字。没有证据的事实不要输出。不编造文献、页码、参数、作者或 DOI。'
 
 
 class ResearchWorkspaceMixin(ResearchPipelineMixin,ResearchRetentionMixin,ResearchVersionsMixin,ResearchBudgetMixin,ResearchMultiMixin):
@@ -42,6 +39,8 @@ class ResearchWorkspaceMixin(ResearchPipelineMixin,ResearchRetentionMixin,Resear
                 if len(self._research_jobs)<50:break
                 if self._research_jobs[key]['status'] not in ('running','cancelling'):self._research_jobs.pop(key)
             job={'id':uuid.uuid4().hex,'action':action,'paper_ids':list(paper_ids),'status':'running','progress':'准备中','cancel':threading.Event()}
+            from .structured_output import PIPELINE_BUDGET
+            job['request_budget']=PIPELINE_BUDGET.get() or {'used':0}
             self._research_jobs[job['id']]=job
         def work():
             try:

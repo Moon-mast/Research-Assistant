@@ -64,7 +64,7 @@ class ResearchMultiMixin:
             if upper>MAX_REQUESTS:raise ValueError(f'预计超过 {MAX_REQUESTS} 次模型调用，请减少论文或先使用图谱模式')
             return {'ok':True,'papers':len(papers),'requests':upper,'latest_requests':4 if full and latest else 0,
                 'request_cap':MAX_REQUESTS,'input_bytes_limit':self._research_prompt_limit(),'future_coverage':coverage,
-                'note':'模型次数为分层调用的保守上界，失败重试最多再一次；引用图谱不调用模型。未找到的 Future Work 不会伪称已覆盖。'}
+                'note':'上面为正常分层调用估算，不含恢复请求；连接重试、JSON 格式恢复与兼容性降级均计入任务总上限，每块最多 3 次实际请求。引用图谱不调用模型。未找到的 Future Work 不会伪称已覆盖。'}
         except (ValueError,TypeError,OSError) as exc:return {'ok':False,'msg':str(exc)}
 
     def _multi_latest(self,topic):
@@ -223,7 +223,7 @@ class ResearchMultiMixin:
                 if seen>6:continue
                 status='unchecked';matching=None
                 if latest and len(paragraph['text'].encode('utf-8'))<=800:
-                    prefix='核对候选方向是否已被提供的近期摘要明确尝试。不能仅因关键词重合判定。返回严格 JSON：{verdict:"already_attempted或not_found或uncertain",reason:"说明",evidence:[{paper_id,block_id,quote}]}。already_attempted 必须逐字引用摘要证据；not_found 不代表证明新颖。候选方向：'+paragraph['text'][:800]+'\n资料：'
+                    prefix='核对候选方向是否已被提供的近期摘要明确尝试。不能仅因关键词重合判定。返回严格 JSON：{"verdict":"already_attempted","reason":"说明","evidence":[{"paper_id":"提供的论文ID","block_id":"abstract","quote":"原文引句"}]}；verdict 可选 already_attempted、not_found、uncertain。already_attempted 必须逐字引用摘要证据；not_found 不代表证明新颖。候选方向：'+paragraph['text'][:800]+'\n资料：'
                     verdicts=[]
                     for batch in pack_rows(latest,self._research_prompt_limit()-len(prefix.encode('utf-8'))-100):
                         answer=self._research_call(prefix+json.dumps(batch,ensure_ascii=False),job)

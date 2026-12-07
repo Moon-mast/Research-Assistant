@@ -1050,7 +1050,7 @@ window.createResearchWorkspace=function(host){
  $('researchWeeklyRefresh').onclick=function(){loadWeekly(true);};
  $('researchSearchText').addEventListener('keydown',function(event){if(event.key==='Enter'&&!$('researchSearch').disabled)$('researchSearch').click();});
  function networkArgs(full){return[Array.from(selected),$('researchNetworkTopic').value,full&&$('researchNetworkLatest').checked,full];}
- $('researchNetworkEstimate').onclick=function(){call('research_multi_preview',networkArgs(true)).then(function(r){$('researchNetworkPlan').textContent=r.papers+' 篇；模型调用 ≤ '+r.requests+' 次，上限 '+r.request_cap+' 次；单次输入预算 '+r.input_bytes_limit+' UTF-8 字节。'+r.note;}).catch(error);};
+ $('researchNetworkEstimate').onclick=function(){call('research_multi_preview',networkArgs(true)).then(function(r){$('researchNetworkPlan').textContent=r.papers+' 篇；正常模型调用 ≤ '+r.requests+' 次，上限 '+r.request_cap+' 次；单次输入预算 '+r.input_bytes_limit+' UTF-8 字节。'+r.note;}).catch(error);};
  $('researchNetworkOnly').onclick=function(){call('research_multi_run',networkArgs(false)).then(function(r){watch(r.job_id);}).catch(error);};
  $('researchNetworkRun').onclick=function(){call('research_multi_run',networkArgs(true)).then(function(r){watch(r.job_id);}).catch(error);};
  $('researchNetworkSnapshot').onchange=function(){$('researchNetworkDelete').disabled=!this.value;if(this.value)openReport(this.value);else clearReport();};

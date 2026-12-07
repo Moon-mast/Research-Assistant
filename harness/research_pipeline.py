@@ -26,16 +26,20 @@ class ResearchPipelineMixin:
         if not plan['ok']:return plan
         def run(job):
             from .research_core import WORKFLOWS
+            from .structured_output import PIPELINE_BUDGET
             completed=[]
             for index,stage in enumerate(plan['stages'],1):
                 if job['cancel'].is_set():return None
                 prefix=f"步骤 {index}/{len(plan['stages'])}：{WORKFLOWS[stage][0]}"
-                child=self.research_run(stage,ids,question or '比较方法、实验条件、证据与局限',first_page,last_page,'中英对照' if preset=='bilingual' else language)
+                token=PIPELINE_BUDGET.set(job['request_budget'])
+                try:child=self.research_run(stage,ids,question or '比较方法、实验条件、证据与局限',first_page,last_page,'中英对照' if preset=='bilingual' else language)
+                finally:PIPELINE_BUDGET.reset(token)
                 if not child['ok']:raise ValueError(child['msg'])
                 job['child_job_id']=child['job_id']
                 while True:
                     if job['cancel'].is_set():self.research_cancel(child['job_id'])
                     state=self.research_job(child['job_id'])['job'];job['progress']=prefix+' — '+state.get('progress','')
+                    job['model_requests']=job['request_budget']['used']
                     if state['status'] not in ('running','cancelling'):break
                     time.sleep(.1)
                 if job['cancel'].is_set():return None

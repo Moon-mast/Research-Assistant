@@ -157,6 +157,8 @@ def chat_completion(
     backoff_initial_ms: int = 500,
     backoff_max_ms: int = 10000,
     on_delta=None,
+    response_format=None,
+    on_attempt=None,
 ):
     """发起一次 chat.completions 请求，提供 on_delta 时使用流式传输。
 
@@ -173,6 +175,8 @@ def chat_completion(
         kwargs["tool_choice"] = "auto"
     if temperature is not None:
         kwargs["temperature"] = temperature
+    if response_format is not None:
+        kwargs["response_format"] = response_format
     if wire_extra:
         # openai 3.x 的 create() 签名严格，未知字段（thinking/output_config 等厂商扩展）
         # 必须走 extra_body 官方透传通道——直接传 kwargs 会 TypeError
@@ -184,6 +188,7 @@ def chat_completion(
     cap_s = max(backoff_max_ms, delay_s * 1000) / 1000.0
     while True:
         try:
+            if on_attempt is not None:on_attempt()
             resp = _completion_attempt(client,kwargs,on_delta,direct_recovery)
             choices = getattr(resp, "choices", None)
             if not choices:
@@ -223,6 +228,10 @@ def chat_completion(
 
 class PartialStreamError(RuntimeError):
     """Never replay a request after emitting part of its response."""
+
+
+class ModelOutputTruncated(PartialStreamError):
+    """Completed stream explicitly reported an output limit, not a network failure."""
 
 
 def _stream_completion(client, kwargs, on_delta):
@@ -272,7 +281,7 @@ def _stream_completion(client, kwargs, on_delta):
         if finish is None:
             raise RuntimeError("流式连接提前结束，未收到完成标记")
         if finish == "length":
-            raise RuntimeError("模型输出达到长度上限，回答未完成")
+            raise ModelOutputTruncated("模型输出达到长度上限，回答未完成")
         message = {"role": "assistant", "content": "".join(content) or ("".join(refused) or None)}
         if calls:
             message["tool_calls"] = [calls[i] for i in sorted(calls)]
@@ -281,6 +290,7 @@ def _stream_completion(client, kwargs, on_delta):
         return ChatCompletion.model_validate({"id": "stream", "object": "chat.completion", "created": 0,
             "model": kwargs["model"], "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
     except Exception as exc:
+        if isinstance(exc,ModelOutputTruncated):raise
         if emitted or calls:
             raise PartialStreamError(str(exc)) from exc
         raise

@@ -83,10 +83,10 @@ class ResearchBudgetMixin:
     def _research_call(self,prompt,job):
         if job['cancel'].is_set():raise ValueError('任务已取消')
         if len(prompt.encode('utf-8'))>self._research_prompt_limit():raise ValueError('请求超过当前模型的保守输入预算，请缩短任务要求')
-        count=job.get('model_requests',0)
-        if count>=MAX_REQUESTS:raise ValueError(f'任务已达到 {MAX_REQUESTS} 次模型调用上限，未提交未完成成果')
-        job['model_requests']=count+1
-        return self._paper_json(prompt)
+        from .structured_output import reserve_request,structured_scope
+        reserve_request(job)
+        kind='audit' if prompt.startswith('核对候选方向是否') else 'report'
+        with structured_scope(job,kind):return self._paper_json(prompt)
 
     def _research_reduce(self,reports,sources,job,instructions,creative=False):
         from .research_core import validate_report

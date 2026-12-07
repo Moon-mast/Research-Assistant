@@ -139,3 +139,6 @@ tmp/
 
 # Local model weights, training corpus and machine-specific validation outputs
 models/
+
+# Generated presentation, document and video deliverables
+output/

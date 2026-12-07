@@ -27,7 +27,7 @@ def extraction(blocks):
 
 
 def model_answer(prompt, system=''):
-    if '输出严格 JSON：{title,sections:' in prompt:
+    if '输出严格 JSON' in prompt and '"sections"' in prompt:
         sources=json.loads(prompt.split('资料：',1)[1])
         def evidence(source):return {'paper_id':source['paper_id'],'block_id':source['id'],'quote':source['text'][:500]}
         if '每个输入段落恰好输出一个段落' in prompt:

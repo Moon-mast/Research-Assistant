@@ -24,13 +24,8 @@ def normalized(text):
 
 
 def parse_json(text):
-    text = text.strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
-    result = json.loads(text)
-    if not isinstance(result, dict):
-        raise ValueError("模型返回的结构不是 JSON 对象")
-    return result
+    from .structured_output import strict_json
+    return strict_json(text)
 
 
 def validate_evidence(items, blocks):
@@ -325,16 +320,15 @@ class PaperWorkspaceMixin:
     def _paper_json(self, prompt):
         from .client import chat_completion, build_wire_extra
         from .config import HarnessConfig
+        from .structured_output import generate_json
         cfg = self.config or HarnessConfig.from_env()
-        from urllib.parse import urlsplit
-        # DeepSeek streams reasoning/keepalive data while constructing the JSON.
-        # This avoids an entirely idle response during lengthy reasoning.
-        on_delta=(lambda text:None) if urlsplit(cfg.base_url).hostname=='api.deepseek.com' else None
         with self._media_client() as client:
-            response = chat_completion(client, messages=[{"role": "system", "content": SYSTEM + "只返回严格 JSON，不输出代码围栏。"},
-                {"role": "user", "content": prompt}], tools=[], model=cfg.model, temperature=None,
-                wire_extra=build_wire_extra(cfg), retry_max=1,on_delta=on_delta)
-        return parse_json(response.choices[0].message.content or "")
+            return generate_json(client,cfg,prompt,SYSTEM,chat_completion,build_wire_extra)
+
+    def _paper_json_for_job(self,prompt,job,kind):
+        from .structured_output import reserve_request,structured_scope
+        reserve_request(job)
+        with structured_scope(job,kind):return self._paper_json(prompt)
 
     def _paper_start_job(self, ident, action, run):
         self._paper_record(ident)
@@ -387,9 +381,9 @@ class PaperWorkspaceMixin:
                         "节点 kind 可选 " + ",".join(KINDS) + "；关系 relation 可选 " + ",".join(RELATIONS) + "。"
                         "每个节点和关系必须附 evidence:[{block_id,quote}]，quote 必须逐字来自相应原文，不能用省略号。"
                         "label和description用中文。关系 level 是 explicit（原文明示）或 inferred（跨段归纳，至少两段证据）。"
-                        "输出 {nodes:[{id,kind,label,description,evidence}],edges:[{source,target,relation,level,description,evidence}]}。"
+                        '输出结构示例：{"nodes":[{"id":"n1","kind":"method","label":"中文概念","description":"说明","evidence":[{"block_id":"提供的块ID","quote":"原文引句"}]}],"edges":[{"source":"n1","target":"n2","relation":"supports","level":"explicit","description":"说明","evidence":[]}]}。' 
                         "片段里没有提到的内容不要猜测；支持关系不等于因果证明。\n资料：" + json.dumps(chunk, ensure_ascii=False))
-                    payload = self._paper_json(prompt)
+                    payload = self._paper_json_for_job(prompt,job,'nodes')
                     if job["cancel"].is_set(): return None
                     # All blocks are available for preserving earlier evidence; newly proposed quotations
                     # must still come only from this chunk.
@@ -414,9 +408,9 @@ class PaperWorkspaceMixin:
                 graph["edges"] = list(edges.values())
                 with self._lock: job["progress"] = "生成整体总结，核对引文位置"
                 compact = [{"id": n["id"], "kind": n["kind"], "label": n["label"], "description": n["description"][:300], "evidence": n["evidence"][:1]} for n in graph["nodes"]]
-                payload = self._paper_json("根据已抽取的论文节点生成整体总结，覆盖研究问题、核心方法、主要发现、前提与局限。"
+                payload = self._paper_json_for_job("根据已抽取的论文节点生成整体总结，覆盖研究问题、核心方法、主要发现、前提与局限。"
                     "每类最多3条。每条必须附来自节点的原文 evidence:[{block_id,quote}]；只使用资料里的事实。"
-                    '输出 {"summary":[{"section":"研究问题/核心方法/主要发现/前提与局限","text":"中文总结","evidence":[]}]}。\n资料：' + json.dumps(compact, ensure_ascii=False))
+                    '输出 {"summary":[{"section":"研究问题/核心方法/主要发现/前提与局限","text":"中文总结","evidence":[]}]}。\n资料：' + json.dumps(compact, ensure_ascii=False),job,'summary')
                 for item in payload.get("summary", [])[:12]:
                     if not isinstance(item, dict): continue
                     evidence = validate_evidence(item.get("evidence"), all_blocks)
