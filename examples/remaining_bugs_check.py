@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ["HARNESS_ENV_FILE"] = str(Path(tempfile.gettempdir()) / "harness-test-no-env")
 
 from assistant_web import Bridge
+from harness.desktop import DesktopStore
 from harness.config import HarnessConfig
 from harness.pdf_tools import build_pdf_tools
 from harness.skills import Skill, _build_library_tools
@@ -24,11 +25,18 @@ from harness.workspace import FolderWorkspace, build_folder_tools
 
 
 class RemainingBugsCheck(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = patch("assistant_web.DesktopStore", return_value=DesktopStore(Path(tmp.name)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_collaboration_preloads_skill_only_into_main(self):
         bridge = Bridge()
         bridge._ensure_engine(HarnessConfig(api_key="test", collab_enabled=True))
         critic_before = list(bridge.engine.critic._extra_system)
-        result = bridge.preload_skill("research-assistant")
+        result = bridge.preload_skill("galaxy-ui")
         self.assertTrue(result.startswith("已载入："), result)
         self.assertIn("【已预载技能】", bridge.engine.main._extra_system[-1])
         self.assertEqual(bridge.engine.critic._extra_system, critic_before)

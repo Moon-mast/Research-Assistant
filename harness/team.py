@@ -89,14 +89,14 @@ class Collaboration:
         self.main.inject_system(text)
 
     # ---------------------------------------------------------- 主流程
-    def run(self, user_input: str) -> str:
+    def run(self, user_input: str, images=None) -> str:
         """让两模型协作完成一条用户请求，返回最终可交付回答。"""
         user_input = (user_input or "").strip()
         if not user_input:
             raise ValueError("user_input 不能为空")
 
         self.on_event(f"协作：主答 {self.main_model} ＋ 审查 {self.critic_model}，最多 {self.max_rounds} 轮")
-        answer = self.main.run(user_input)
+        answer = self.main.run(user_input, images=images) if images else self.main.run(user_input)
         if not answer:
             answer = "（主模型未给出文本回答）"
 

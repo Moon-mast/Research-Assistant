@@ -83,6 +83,7 @@ ipython_config.py
 
 # Environments
 .env
+.desktop-data/
 .envrc
 .venv
 env/
@@ -129,3 +130,12 @@ assets/wakaba.ico
 若叶睦网页版助手.bat
 打包exe.bat
 scripts/build_live_ui.py
+
+# Reproducible desktop package definition
+!assistant_web.spec
+
+# Local document inspection intermediates
+tmp/
+
+# Local model weights, training corpus and machine-specific validation outputs
+models/

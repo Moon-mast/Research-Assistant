@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ["HARNESS_ENV_FILE"] = str(Path(tempfile.gettempdir()) / "harness-test-no-env")
 
 from assistant_web import Bridge
+from harness.desktop import DesktopStore, protect_key
 from harness.config import HarnessConfig
 from harness.tools import make_tool
 from harness import python_tools
@@ -28,6 +29,12 @@ from examples.mock_e2e import Handler, SEEN
 
 class PriorityBugsCheck(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = DesktopStore(Path(tmp.name))
+        patcher = patch("assistant_web.DesktopStore", return_value=store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.cfg = HarnessConfig(base_url="https://example.invalid/v1",
                                  api_key="test-key", model="test-model")
 
@@ -84,7 +91,10 @@ class PriorityBugsCheck(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(bridge.engine_kind, "collab")
         self.assertEqual(bridge.engine.main.config.api_key, "test-key")
-        persist.assert_called_once_with(self.cfg.base_url, "test-key", self.cfg.model)
+        persisted = bridge.store.read("connection", {})
+        self.assertNotIn("test-key", json.dumps(persisted))
+        self.assertEqual(protect_key(persisted["encrypted_key"], decrypt=True), "test-key")
+        persist.assert_not_called()  # GUI no longer writes plaintext keys to .env.
 
     def test_boot_local_without_key_then_chat(self):
         SEEN.clear()

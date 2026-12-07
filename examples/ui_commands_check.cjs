@@ -10,7 +10,7 @@ const end = html.indexOf('  /* ---------- 浏览器预览', start);
 assert.ok(start >= 0 && end > start);
 let selected, opened = 0;
 const context = {api: {set_folder: async p => { selected = p; return 'ok'; }},
-  toast() {}, openFolderPicker() { opened++; }};
+  toast() {}, refreshBoot() {}, openFolderPicker() { opened++; }};
 vm.createContext(context);
 vm.runInContext(html.slice(start, end), context);
 (async () => {

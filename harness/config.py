@@ -58,7 +58,7 @@ class HarnessConfig:
     context_compress_mid: bool = True       # 单轮任务中途超预算时，也自动折叠更早的已消费工具回合
     # —— 模型调用方式（仿 DeepSeek Harness dsh-llm-deepseek 的请求体与 dsh-llm-retry 的重试）——
     llm_thinking: str = "auto"              # auto|enabled|disabled；auto=仅 DeepSeek 端点注入 thinking
-    llm_reasoning_effort: str = "high"      # off|low|high|max（dsh 默认 high；thinking 关闭时强制 off）
+    llm_reasoning_effort: str = "high"      # off|low|medium|high|xhigh|max；支持范围取决于模型
     llm_max_tokens: int = 0                 # 每请求输出上限；0=不传（服务端默认；dsh 默认 256000）
     llm_retry_max: int = 5                  # 限流/5xx/超时/断连/空响应 的重试次数（dsh normal 模式同款）
     llm_retry_backoff_initial_ms: int = 500 # 退避起始（dsh：500ms）
@@ -100,7 +100,7 @@ class HarnessConfig:
         if llm_thinking not in ("auto", "enabled", "disabled"):
             llm_thinking = "auto"
         llm_effort = (_f("LLM_REASONING_EFFORT") or "high").strip().lower()
-        if llm_effort not in ("off", "low", "high", "max"):
+        if llm_effort not in ("off", "low", "medium", "high", "xhigh", "max"):
             llm_effort = "high"
         llm_max_tokens = _int("LLM_MAX_TOKENS", 0)
         llm_retry_max = _int("LLM_RETRY_MAX", 5)

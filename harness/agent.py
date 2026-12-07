@@ -51,6 +51,7 @@ class Agent:
         # 破坏性工具（如 write_file）执行前的用户确认回调。
         # 返回 True=允许；False=拒绝；字符串=拒绝并附上用户理由（会一并回传模型）。
         self.confirm_handler = confirm_handler
+        self.on_response = None  # Desktop: (start | delta | done | error, text).
         # ask_user 提问工具：返回用户对问题的文字回答（交由宿主弹内联提问）。
         self.ask_handler = ask_handler
 
@@ -113,7 +114,7 @@ class Agent:
             self.messages.append({"role": "system", "content": text})
 
     # ---- 主入口 ----
-    def run(self, user_input: str) -> str:
+    def run(self, user_input: str, images=None) -> str:
         """处理一条用户输入，跑完整个工具循环，返回最终文本回答。
 
         对话历史保存在 self.messages 里，连续调用 run 即多轮对话。
@@ -131,24 +132,26 @@ class Agent:
             # （只在轮次边界压缩，绝不在工具循环中途动消息；已发消息保持不变以命中前缀缓存）
             self._heal_dangling_tail()
             self._maybe_compact_before_turn()
-        self.messages.append({"role": "user", "content": user_input})
+        content = user_input if not images else [{"type": "text", "text": user_input}] + [
+            {"type": "image_url", "image_url": {"url": url}} for url in images]
+        self.messages.append({"role": "user", "content": content})
 
         for step in range(1, self.max_iterations + 1):
             if self.verbose:
                 print(f"[agent] step {step}/{self.max_iterations}，历史消息 {len(self.messages)} 条")
 
-            response = chat_completion(
-                self.client,
-                messages=self.messages,
-                tools=self.tools,
-                model=self.config.model,
-                temperature=self.config.temperature,
-                verbose=self.verbose,
-                wire_extra=self._wire_extra,
-                **self._retry_kw,
-            )
+            if self.on_response:
+                self.on_response("start", "")
+            try:
+                response = self._request_completion()
+            except Exception as exc:
+                if self.on_response:
+                    self.on_response("error", str(exc))
+                raise
             message = response.choices[0].message
             assistant_msg = self._assistant_to_param(message)
+            if self.on_response:
+                self.on_response("done", assistant_msg.get("content") or "")
             self.messages.append(assistant_msg)
 
             tool_calls = assistant_msg.get("tool_calls")
@@ -158,14 +161,7 @@ class Agent:
             # 模型要求调用工具：逐个执行并回填（可能同一轮并行调多个工具）
             for tc in tool_calls:
                 tool_result = self._handle_tool_call(tc)
-                self.messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "content": tool_result.display,
-                    }
-                )
-            # 单轮中途：这轮历史若已超预算，自动折叠更早的已消费工具回合，再发下一次请求
+                self.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": tool_result.display})
             self._maybe_compact_mid_turn()
 
         raise IterationLimitError(
@@ -174,6 +170,19 @@ class Agent:
             "可在 .env 里调大 AGENT_MAX_ITERATIONS（默认 40，科研长任务建议 60~200）后重试，"
             "或用 agent.reset() / CLI 的 /clear 重来。"
         )
+
+    def _request_completion(self):
+        return chat_completion(
+                self.client,
+                messages=self.messages,
+                tools=self.tools,
+                model=self.config.model,
+                temperature=self.config.temperature,
+                verbose=self.verbose,
+                wire_extra=self._wire_extra,
+                **({"on_delta": lambda text: self.on_response("delta", text)} if self.on_response else {}),
+                **self._retry_kw,
+            )
 
     # ---- 内部 ----
     def _handle_tool_call(self, tc: dict) -> ToolResult:
@@ -252,6 +261,8 @@ class Agent:
                     }
                 )
         param: dict = {"role": "assistant", "content": content}
+        if getattr(message, "reasoning_content", None):
+            param["reasoning_content"] = message.reasoning_content
         if tool_calls:
             param["tool_calls"] = tool_calls
         return param

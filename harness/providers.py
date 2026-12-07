@@ -80,12 +80,15 @@ def fetch_remote_models(base_url: str, api_key: str = "", timeout: float = 8.0) 
     失败抛异常，由调用方决定回退到静态建议。
     """
     try:
-        from openai import OpenAI
+        from openai import OpenAI, DefaultHttpxClient
     except Exception as e:  # pragma: no cover
         raise RuntimeError("未安装 openai 包，无法拉取模型列表") from e
-    client = OpenAI(base_url=base_url, api_key=api_key or "empty",
-                    timeout=timeout, max_retries=0)
-    ids = [str(m.id) for m in client.models.list()]
+    from urllib.parse import urlsplit
+    local = urlsplit(base_url).hostname in ("localhost", "127.0.0.1", "::1")
+    extra = {"http_client": DefaultHttpxClient(trust_env=False)} if local else {}
+    with OpenAI(base_url=base_url, api_key=api_key or "empty",
+                timeout=timeout, max_retries=0, **extra) as client:
+        ids = [m.id.strip() for m in client.models.list() if isinstance(m.id, str) and m.id.strip()]
     return list(dict.fromkeys(ids))
 
 
