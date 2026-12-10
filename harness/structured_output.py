@@ -100,12 +100,12 @@ def unsupported_format(exc):
 
 
 def generate_json(client,cfg,prompt,system,completion,wire):
-    from .client import ModelOutputTruncated
+    from .client import ModelOutputTruncated,ModelConnectionError,PartialStreamError,connection_error_message
     ctx=REQUEST_CONTEXT.get();job,kind=ctx if ctx else (None,None)
     location=job.get('progress','当前分块') if job else '当前分块'
     key=(cfg.base_url.rstrip('/'),cfg.model)
     with _LOCK:mode=key not in _UNSUPPORTED
-    attempts=0;recovered=False;reason=''
+    attempts=0;recovered=False;reason='';transport_stream=False
     def before():
         nonlocal attempts
         if attempts>=3:raise StructuredOutputError('当前分块已达到 3 次请求保护上限')
@@ -122,7 +122,7 @@ def generate_json(client,cfg,prompt,system,completion,wire):
             try:
                 from urllib.parse import urlsplit
                 response=completion(client,messages=[{'role':'system','content':instructions},{'role':'user','content':prompt}],tools=[],model=cfg.model,temperature=None,
-                    wire_extra=wire(cfg),retry_max=1,on_delta=(lambda text:None) if urlsplit(cfg.base_url).hostname=='api.deepseek.com' else None,
+                    wire_extra=wire(cfg),retry_max=0 if transport_stream and attempts>=2 else 1,on_delta=(lambda text:None) if transport_stream or urlsplit(cfg.base_url).hostname=='api.deepseek.com' else None,
                     response_format={'type':'json_object'} if mode else None,on_attempt=before)
                 choice=response.choices[0]
                 if choice.finish_reason=='length':raise ModelOutputTruncated('模型输出达到长度上限')
@@ -134,7 +134,26 @@ def generate_json(client,cfg,prompt,system,completion,wire):
                 except StructuredOutputError as exc:reason=str(exc)
             except ModelOutputTruncated:
                 reason='输出被长度上限截断，请缩短字段内容；保留必要证据和完整结构'
+            except (ModelConnectionError,PartialStreamError):
+                # JSON is buffered privately; no user-visible answer/tool effects have been emitted.
+                # Keep the same provider/key and the existing three-wire-request budget.
+                if attempts>=3:raise
+                transport_stream=True
+                if job is not None:
+                    job['transport_recoveries']=job.get('transport_recoveries',0)+1
+                    job['progress']=location+' · 连接中断，改用缓冲流式恢复当前分块'
+                    if job['cancel'].wait(1):raise StructuredOutputError('任务已取消，未发送恢复请求')
+                continue
             except Exception as exc:
+                if 'upstream response stream ended before completion' in str(exc).lower():
+                    if attempts>=3:
+                        raise ModelConnectionError(connection_error_message(exc,cfg.base_url,cfg.api_key)) from exc
+                    transport_stream=True
+                    if job is not None:
+                        job['transport_recoveries']=job.get('transport_recoveries',0)+1
+                        job['progress']=location+' · 上游流式响应中断，恢复当前分块'
+                        if job['cancel'].wait(1):raise StructuredOutputError('任务已取消，未发送恢复请求')
+                    continue
                 if mode and unsupported_format(exc):
                     with _LOCK:_UNSUPPORTED.add(key)
                     mode=False

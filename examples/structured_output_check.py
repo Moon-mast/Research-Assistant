@@ -29,6 +29,9 @@ def endpoint(responses,stream=False):
         def do_POST(self):
             request=json.loads(self.rfile.read(int(self.headers['Content-Length'])));calls.append(request)
             value=responses(request,len(calls)) if callable(responses) else responses[min(len(calls)-1,len(responses)-1)]
+            if value=='DROP':self.close_connection=True;return
+            if value=='EMPTY_STREAM':
+                self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers();self.close_connection=True;return
             if isinstance(value,tuple):
                 status,body=value;raw=json.dumps({'error':body}).encode();self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
             content,finish=value if isinstance(value,list) else (value,'stop')
@@ -52,6 +55,33 @@ def job():return {'cancel':threading.Event(),'progress':'阅读与总结，分�
 def run(target,state):return ResearchBudgetMixin._research_call(target,'请返回 JSON 报告。资料内容固定。',state)
 
 class StructuredCheck(unittest.TestCase):
+    def test_upstream_stream_error_switches_to_buffered_stream(self):
+        error=(502,{'message':'Upstream response stream ended before completion'})
+        with endpoint([error,error,json.dumps(GOOD)]) as (target,calls,_):
+            self.assertEqual(run(target,job()),GOOD)
+        self.assertEqual(len(calls),3);self.assertTrue(calls[-1]['stream'])
+
+    def test_empty_unfinished_stream_can_recover_without_accepting_it(self):
+        with endpoint(['EMPTY_STREAM',json.dumps(GOOD)],True) as (target,calls,_):
+            self.assertEqual(run(target,job()),GOOD)
+        self.assertEqual(len(calls),2)
+
+    def test_gateway_disconnect_recovers_with_buffered_stream(self):
+        def replies(request,index):return json.dumps(GOOD) if request.get('stream') else 'DROP'
+        with endpoint(replies) as (target,calls,_):
+            state=job();self.assertEqual(run(target,state),GOOD)
+        self.assertEqual(len(calls),3);self.assertEqual(state['model_requests'],3)
+        self.assertFalse(calls[0].get('stream'));self.assertTrue(calls[2]['stream'])
+        self.assertEqual(calls[0]['messages'],calls[2]['messages'])
+        self.assertEqual(state['transport_recoveries'],1)
+
+    def test_gateway_disconnect_stops_after_three_requests(self):
+        from harness.client import ModelConnectionError
+        with endpoint(['DROP']) as (target,calls,_):
+            state=job()
+            with self.assertRaises(ModelConnectionError):run(target,state)
+        self.assertEqual(len(calls),3);self.assertEqual(state['model_requests'],3)
+
     def test_exact_6741_column_error_recovers_only_current_request(self):
         broken='{"title":"test",'+(' '*6725)+"'bad':1}"
         with endpoint([broken,json.dumps(GOOD)]) as (target,calls,cfg):

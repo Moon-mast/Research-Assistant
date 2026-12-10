@@ -68,6 +68,10 @@ def connection_error_message(error,base_url='',api_key=''):
     lower=details.lower()
     if 'illegal header' in lower or 'unicodeencodeerror' in lower:
         reason='请求头格式无效，请重新粘贴完整 API 密钥，检查是否混入换行或不可见字符'
+    elif 'upstream response stream ended before completion' in lower:
+        reason='模型服务的上游流式响应提前结束，请稍后重试或检查该模型接口可用性'
+    elif 'remoteprotocolerror' in lower:
+        reason='模型服务或中间代理提前断开连接，请检查该接口可用性，或降低推理强度后重试'
     elif 'proxy' in lower:
         reason='系统代理连接失败，请检查本机代理服务是否可用'
     elif any(word in lower for word in ('ssl','tls','certificate')):
@@ -279,7 +283,7 @@ def _stream_completion(client, kwargs, on_delta):
             if choice.finish_reason:
                 finish = choice.finish_reason
         if finish is None:
-            raise RuntimeError("流式连接提前结束，未收到完成标记")
+            raise PartialStreamError("流式连接提前结束，未收到完成标记")
         if finish == "length":
             raise ModelOutputTruncated("模型输出达到长度上限，回答未完成")
         message = {"role": "assistant", "content": "".join(content) or ("".join(refused) or None)}

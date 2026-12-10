@@ -3,7 +3,7 @@ import base64
 import csv
 import json
 from datetime import datetime,timezone,timedelta
-from .research_network import fetch_metadata
+from .research_network import fetch_metadata, download_pdf
 from io import StringIO
 import math
 from pathlib import Path
@@ -158,24 +158,14 @@ class ResearchDiscoveryMixin:
                 with self._lock:job['progress']=f'下载 arXiv PDF {index}/{len(ids)}'
                 path=self.store.root/'research-downloads'/(uuid.uuid4().hex+'.pdf');path.parent.mkdir(parents=True,exist_ok=True)
                 try:
-                    request=Request('https://arxiv.org/pdf/'+ident,headers={'User-Agent':'Research-Assistant/0.15'})
                     with self._research_search_lock:
                         pause=max(0,3-(time.monotonic()-self._research_last_search))
-                        if pause:time.sleep(pause)
+                        if pause and job['cancel'].wait(pause):return {'imported':imported,'errors':errors}
                         try:
-                            with build_opener(ArxivRedirect()).open(request,timeout=60) as response:
-                                length=0
-                                with path.open('wb') as target:
-                                    while True:
-                                        piece=response.read(65536)
-                                        if not piece:break
-                                        length+=len(piece)
-                                        if length>100*1024*1024:raise ValueError('下载超过 100 MB 上限')
-                                        if job['cancel'].is_set():return {'imported':imported,'errors':errors}
-                                        target.write(piece)
+                            complete=download_pdf(ident,path,build_opener(ArxivRedirect()),job['cancel'],
+                                progress=lambda text:job.update(progress=f'下载 PDF {index}/{len(ids)} · '+text))
+                            if not complete:return {'imported':imported,'errors':errors}
                         finally:self._research_last_search=time.monotonic()
-                    with path.open('rb') as stream:
-                        if not stream.read(5).startswith(b'%PDF-'):raise ValueError('服务器未返回 PDF')
                     result=self.paper_import(str(path),research=True,cancel=job['cancel'],progress=lambda page,total,ocr:job.update(progress=f'导入下载论文 · 第 {page}/{total} 页'+(' · 本机 OCR' if ocr else '')))
                     if not result['ok']:raise ValueError(result['msg'])
                     record=self._paper_record(result['id']);source=self._research_search_cache[ident]
