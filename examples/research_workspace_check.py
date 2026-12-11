@@ -252,6 +252,19 @@ class ResearchCheck(PaperCheck):
         payload={'title':'bad','sections':[{'heading':'bad','paragraphs':[{'text':'invented','evidence':[{'paper_id':self.ident,'block_id':source['id'],'quote':'nonexistent quote'}]}]}]}
         self.assertRaises(ValueError,validate_report,payload,[source])
 
+    def test_translation_merged_paragraph_recovers_per_source(self):
+        calls=[]
+        def answer(prompt):
+            calls.append(prompt)
+            if len(calls)==1:return {'title':'译文','sections':[{'heading':'译文','paragraphs':[{'text':'模型合并了原文段落'}]}]}
+            return json.loads(model_answer(prompt))
+        with patch.object(self.b,'_paper_json',side_effect=answer):
+            started=self.b.research_run('translate',[self.ident],'',1,0,'中英对照')
+            job=self.wait_research(started['job_id']);self.assertEqual(job['status'],'completed',job)
+        report=self.b._research_report(job['result']['report_id'])
+        self.assertGreater(len(calls),1);self.assertEqual(len(report['citations']),2)
+        self.assertEqual(sum(len(s['table']['rows']) for s in report['sections']),2)
+
     def test_native_pdf_word_export_and_edit_guard(self):
         from pypdf import PdfReader
         from docx import Document

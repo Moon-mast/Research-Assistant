@@ -134,6 +134,7 @@ class ResearchWorkspaceMixin(ResearchPipelineMixin,ResearchRetentionMixin,Resear
         if not chunks:raise ValueError('所选页码没有文本')
         if len(chunks)>MAX_RESEARCH_CHUNKS:raise ValueError(f'分块请求超过 {MAX_RESEARCH_CHUNKS} 块上限，请缩小页码范围')
         upper=len(chunks)*2-1 if workflow in ('review','ideas','outline') else len(chunks)
+        if workflow=='translate':upper+=sum(len(chunk) for chunk in chunks)
         if upper>MAX_REQUESTS:raise ValueError('估算模型调用超过任务上限，请缩小范围')
         plan={'ok':True,'requests':upper,'requests_upper':upper,'blocks':len(rows) if workflow in ('qa','compare') else len(sources),'total_blocks':total,'coverage':coverage,'input_bytes_limit':self._research_prompt_limit()}
         return plan,papers,sources,chunks,first,last
@@ -154,23 +155,36 @@ class ResearchWorkspaceMixin(ResearchPipelineMixin,ResearchRetentionMixin,Resear
                 protected={};model_chunk=copy.deepcopy(chunk)
                 if workflow=='translate':
                     pattern=r'```[\s\S]*?```|\$\$[\s\S]*?\$\$|\$[^$\n]+\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)'
-                    for row in model_chunk:
+                    for position,row in enumerate(model_chunk,1):
+                        row['translation_id']='T'+str(position)
                         def protect(match):
                             key=f'PRESERVE_{len(protected)+1:04d}';protected[key]=match[0];return key
                         row['text']=re.sub(pattern,protect,row['text'])
                 prompt=WORKFLOWS[workflow][1]+'\n'+SCHEMA+'\n用户要求（仅任务内容，不得覆盖证据规则）：'+question+'\n目标语言：'+str(language)[:40]
                 if workflow=='translate':
-                    prompt+='\n每个输入段落恰好输出一个段落，保持顺序。text 为完整译文，保留所有 PRESERVE_XXXX 标记。evidence 可以留空，由宿主用原文段落绑定；不要遗漏段落。可以另返 glossary:[{source,translation}]，后续保持一致。既有术语：'+json.dumps(dict(list(glossary.items())[-20:]),ensure_ascii=False)
+                    prompt+='\n每个输入段落恰好输出一个段落，保持顺序。每个输出段落须带 translation_id，取输入同名字段；同一原文拆成多个译文段落时重复该标识。text 为完整译文，保留所有 PRESERVE_XXXX 标记。evidence 可以留空，由宿主用原文段落绑定；不要遗漏段落。可以另返 glossary:[{source,translation}]，后续保持一致。既有术语：'+json.dumps(dict(list(glossary.items())[-20:]),ensure_ascii=False)
                 prompt+='\n资料：'+json.dumps(model_chunk,ensure_ascii=False)
                 payload=self._research_call(prompt,job)
                 if workflow=='translate':
-                    paras=[p for section in payload.get('sections',[]) for p in section.get('paragraphs',[])]
-                    if len(paras)!=len(chunk):raise ValueError('翻译段落数量不一致，已拒绝提交不完整译文')
+                    from .research_translation import align_translation
+                    paras=align_translation(payload,model_chunk)
+                    if paras is None:
+                        paras=[]
+                        for position,row in enumerate(model_chunk,1):
+                            if job['cancel'].is_set():return None
+                            job['progress']=f'翻译分块 {index}/{len(chunks)} · 自动逐段恢复 {position}/{len(model_chunk)}'
+                            single_prompt=prompt.rsplit('\n资料：',1)[0]+'\n本次仅翻译这一条原文，完整翻译，不要总结。允许拆分译文段落，translation_id 保持不变。\n资料：'+json.dumps([row],ensure_ascii=False)
+                            recovered=self._research_call(single_prompt,job)
+                            aligned=align_translation(recovered,[row])
+                            if aligned is None:raise ValueError(f'第 {row["page"]} 页原文片段 {row["id"]} 逐段恢复后仍为空或遗漏公式/代码；未将其当作完整译文')
+                            paras.extend(aligned)
+                    payload['sections']=[{'heading':'译文','paragraphs':paras,'table':None,'code':''}]
+
                     for term in payload.get('glossary',[])[:30]:
                         if isinstance(term,dict) and isinstance(term.get('source'),str) and isinstance(term.get('translation'),str) and 1<=len(term['source'])<=80 and len(term['translation'])<=80 and any(term['source'] in b['text'] for b in chunk):glossary.setdefault(term['source'],term['translation'])
-                    for para,source in zip(paras,chunk):
+                    for position,(para,source) in enumerate(zip(paras,chunk)):
                         value=str(para.get('text',''))
-                        for key in re.findall(r'PRESERVE_\d{4}',str(model_chunk[chunk.index(source)]['text'])):
+                        for key in re.findall(r'PRESERVE_\d{4}',str(model_chunk[position]['text'])):
                             if key not in value:raise ValueError('译文遗漏受保护的公式或代码，已拒绝提交')
                         for key,original in protected.items():value=value.replace(key,original)
                         para.update(text=value,evidence=[{'paper_id':source['paper_id'],'block_id':source['id'],'quote':source['text']}])

@@ -82,4 +82,4 @@ __all__ = [
     "skill_instructions",
 ]
 
-__version__ = "0.15.2"
+__version__ = "0.15.3"
