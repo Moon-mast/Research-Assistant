@@ -36,6 +36,8 @@ from harness.archive_cleanup import ArchiveCleanupMixin
 from harness.paper_workspace import PaperWorkspaceMixin
 from harness.research_workspace import ResearchWorkspaceMixin
 from harness.research_discovery import ResearchDiscoveryMixin
+from harness.research_references import ResearchReferencesMixin
+from harness.research_radar import ResearchRadarMixin
 from harness.clipboard import ClipboardMixin
 
 try:
@@ -63,7 +65,7 @@ def _is_local_endpoint(base_url: str) -> bool:
         return False
 
 
-class Bridge(ClipboardMixin, CodexDesktopMixin, DeveloperWorkspaceMixin, MediaWorkspaceMixin, ScheduledTasksMixin, CapabilitiesMixin, ArchiveCleanupMixin, PaperWorkspaceMixin, ResearchWorkspaceMixin, ResearchDiscoveryMixin):
+class Bridge(ClipboardMixin, CodexDesktopMixin, DeveloperWorkspaceMixin, MediaWorkspaceMixin, ScheduledTasksMixin, CapabilitiesMixin, ArchiveCleanupMixin, PaperWorkspaceMixin, ResearchWorkspaceMixin, ResearchDiscoveryMixin, ResearchReferencesMixin, ResearchRadarMixin):
     """暴露给页面 JS 的后端（js_api）。所有方法都可被页面异步调用。"""
 
     def __init__(self, store=None):
@@ -91,6 +93,7 @@ class Bridge(ClipboardMixin, CodexDesktopMixin, DeveloperWorkspaceMixin, MediaWo
         self._local_paper_service = None
         self._init_research()
         self._init_papers()
+        self._init_radar()
         self._init_codex()
         self._init_scheduler()
         self._migrate_conversations()
@@ -130,8 +133,8 @@ class Bridge(ClipboardMixin, CodexDesktopMixin, DeveloperWorkspaceMixin, MediaWo
         from harness.providers import PROVIDERS
         from harness.skills import discover, default_skills_dir
 
-        cfg = self._connection_config()
         with self._lock:
+            cfg = self._connection_config()
             if not self._loaded:
                 self._loaded = True
                 saved = self.store.read("connection", {})
@@ -188,6 +191,7 @@ class Bridge(ClipboardMixin, CodexDesktopMixin, DeveloperWorkspaceMixin, MediaWo
             "context_budget": cfg.context_budget_tokens,
             "max_iterations": cfg.max_iterations,
             "request_timeout": cfg.request_timeout,
+            "llm_retry_max": cfg.llm_retry_max,
             "conversations": self.conversation_list(),
             "conversation": self._visible_conversation(self._conversation),
             "draft": self._conversation_draft(),
@@ -627,6 +631,8 @@ class Bridge(ClipboardMixin, CodexDesktopMixin, DeveloperWorkspaceMixin, MediaWo
 
             if self.busy:
                 return {"ok": False, "msg": "正在生成中，先等一下再改设置"}
+            if self._research_busy() or any(j['status'] in ('running', 'cancelling') for j in self._paper_jobs.values()):
+                return {"ok": False, "msg": "请等待科研或论文任务结束后再更改模型接入设置"}
 
             p = next((x for x in PROVIDERS if x.id == provider_id), None) if provider_id else None
             base = (base_url or (p.base_url if p else "")).strip()
@@ -946,7 +952,7 @@ class Bridge(ClipboardMixin, CodexDesktopMixin, DeveloperWorkspaceMixin, MediaWo
                     raise ValueError(f"{key} 选项无效")
                 changes[key] = values[key]
         for key, lo, hi in [("context_budget_tokens", 0, 2000000), ("max_iterations", 1, 200),
-                            ("request_timeout", 5, 600)]:
+                            ("request_timeout", 5, 600), ("llm_retry_max", 0, 5)]:
             if key in values:
                 if isinstance(values[key], bool) or int(values[key]) != float(values[key]):
                     raise ValueError(f"{key} 必须为整数")
@@ -1143,6 +1149,7 @@ class Bridge(ClipboardMixin, CodexDesktopMixin, DeveloperWorkspaceMixin, MediaWo
     def _shutdown(self):
         from harness.local_paper_model import stop as stop_local_paper
         stop_local_paper(self._local_paper_service)
+        self._radar_stop.set()
         self._close_research()
         self._close_papers()
         self._scheduler.close()
@@ -1190,4 +1197,24 @@ def main() -> None:
 if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()
-    main()
+    if sys.argv[1:] == ['--research-layout-worker']:
+        # PyInstaller's windowed bootloader can set stdin/stdout to None even
+        # when the parent provided pipes. Reopen only those inherited handles.
+        if sys.platform == 'win32' and (sys.stdin is None or sys.stdout is None):
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            std = ctypes.WinDLL('kernel32', use_last_error=True).GetStdHandle
+            std.argtypes = (wintypes.DWORD,)
+            std.restype = wintypes.HANDLE
+            for name, code, flag, mode in [('stdin', -10, os.O_RDONLY, 'r'), ('stdout', -11, os.O_WRONLY, 'w')]:
+                if getattr(sys, name) is None:
+                    handle = std(code)
+                    if not handle or handle == wintypes.HANDLE(-1).value:
+                        sys.exit(2)
+                    fd = msvcrt.open_osfhandle(handle, flag | os.O_BINARY)
+                    setattr(sys, name, os.fdopen(fd, mode, encoding='utf-8'))
+        from harness.paper_layout import worker
+        worker()
+    else:
+        main()

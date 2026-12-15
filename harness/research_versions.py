@@ -1,11 +1,88 @@
 """Reviewable duplicate-paper choices with revision and active-task guards."""
 import copy
+from difflib import SequenceMatcher
 import hashlib
 import json
 from .research_core import tokens
 
 
+MAX_DIFF_PAGES = 300
+MAX_DIFF_BLOCKS = 1500
+MAX_DIFF_CHARS = 300_000
+MAX_DIFF_ITEMS = 80
+
+
+def _diff_input(record):
+    blocks = record['blocks']
+    if (record['pages'] > MAX_DIFF_PAGES or len(blocks) > MAX_DIFF_BLOCKS or
+            sum(len(b['text']) for b in blocks) > MAX_DIFF_CHARS):
+        raise ValueError(f'版本比较每篇限 {MAX_DIFF_PAGES} 页、{MAX_DIFF_BLOCKS} 个文本块、{MAX_DIFF_CHARS} 字，请先选取较短版本')
+    rows = [(b['page'], b['id'], ' '.join(b['text'].split())) for b in blocks if b['text'].strip()]
+    if not rows:
+        raise ValueError('有论文没有可比较的正文，请先核对原文或补做 OCR')
+    info = {key: record.get(key) for key in ('id', 'revision', 'title', 'pages', 'version')}
+    info['text_pages'] = len({row[0] for row in rows})
+    return info, rows
+
+
+def _excerpt(row, offset):
+    if row is None:
+        return None
+    page, block_id, text = row
+    start = max(0, offset - 60)
+    end = start + 240
+    return {'page': page, 'block_id': block_id,
+            'text': ('…' if start else '') + text[start:end] + ('…' if end < len(text) else '')}
+
+
+def _compare_blocks(left, right):
+    # Match text independently of PDF page and extraction IDs so a new title page
+    # doesn't turn the entire document into deletions and insertions.
+    matcher = SequenceMatcher(None, [r[2] for r in left], [r[2] for r in right], autojunk=False)
+    counts = dict(added=0, removed=0, changed=0, moved=0, unchanged=0)
+    changes = []
+    for tag, a, b, c, d in matcher.get_opcodes():
+        for i in range(max(b - a, d - c)):
+            old = left[a + i] if a + i < b else None
+            new = right[c + i] if c + i < d else None
+            if tag == 'equal':
+                kind = 'unchanged' if old[0] == new[0] else 'moved'
+            elif old is None:
+                kind = 'added'
+            elif new is None:
+                kind = 'removed'
+            else:
+                kind = 'changed'
+            counts[kind] += 1
+            if kind == 'unchanged' or len(changes) >= MAX_DIFF_ITEMS:
+                continue
+            offset = 0
+            if kind == 'changed':
+                # Center the excerpt near the first difference, even in a long paragraph.
+                for x, y in zip(old[2], new[2]):
+                    if x != y:
+                        break
+                    offset += 1
+            changes.append({'kind': kind, 'left': _excerpt(old, offset), 'right': _excerpt(new, offset)})
+    total = sum(counts.values()) - counts['unchanged']
+    return {'counts': counts, 'changes': changes, 'total': total, 'truncated': total > len(changes)}
+
+
 class ResearchVersionsMixin:
+    def research_version_diff(self, left_id, right_id):
+        """Read two snapshots; neither resolve a group nor persist a report."""
+        try:
+            if left_id == right_id:
+                raise ValueError('请选择两篇不同的论文')
+            with self._lock, self.store.lock:
+                left, a = _diff_input(self._paper_record(left_id))
+                right, b = _diff_input(self._paper_record(right_id))
+            return {'ok': True, 'left': left, 'right': right, **_compare_blocks(a, b),
+                    'note': '按勾选顺序 A → B 比较提取文本，合并空白后按块对齐，替换区按顺序配对。'
+                            '仅列差异摘录；无文本页、图片、版式不作比较。分块和 OCR 可能影响结果，请核对原页。'}
+        except (ValueError, OSError, TypeError) as exc:
+            return {'ok': False, 'msg': str(exc)}
+
     def _version_records(self):
         with self._lock:
             return [self._paper_record(p['id']) for p in self.papers_list()['items']]

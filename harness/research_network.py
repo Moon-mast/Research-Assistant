@@ -61,20 +61,34 @@ class PublicRedirect(HTTPRedirectHandler):
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 
 
-def fetch_metadata(url,opener=None,limit=4000000,attempts=2):
+def fetch_metadata(url,opener=None,limit=4000000,attempts=2,cancel=None):
     p=urlsplit(url)
     if p.scheme!='https' or p.hostname not in HOSTS or p.username or p.password:
         raise ValueError('公开接口地址无效')
     request=Request(url,headers={'User-Agent':'Research-Assistant/0.15 (local desktop research tool)','Accept':'application/json, application/atom+xml'})
+    deadline=time.monotonic()+30
     for attempt in range(attempts):
+        if cancel is not None and cancel.is_set():raise InterruptedError('已取消检索')
+        remaining=deadline-time.monotonic()
+        if remaining<=0:raise TimeoutError('元数据检索超过总时限')
         try:
             # urllib inherits the Windows system proxy; default certificate validation stays enabled.
-            with (opener or build_opener(PublicRedirect())).open(request,timeout=12) as response:
-                raw=response.read(limit+1)
-                if len(raw)>limit:raise ValueError('接口响应超过大小上限')
-                return raw
+            with (opener or build_opener(PublicRedirect())).open(request,timeout=min(12,remaining)) as response:
+                raw=bytearray()
+                read=getattr(response,'read1',response.read)
+                while True:
+                    if cancel is not None and cancel.is_set():raise InterruptedError('已取消检索')
+                    if time.monotonic()>=deadline:raise TimeoutError('元数据检索超过总时限')
+                    piece=read(min(65536,limit+1-len(raw)))
+                    if not piece:break
+                    raw.extend(piece)
+                    if len(raw)>limit:raise ValueError('接口响应超过大小上限')
+                if hasattr(response,'headers') and int(response.headers.get('Content-Length',len(raw)))!=len(raw):
+                    raise IncompleteRead(b'')
+                return bytes(raw)
         except HTTPError as exc:
             if exc.code not in (429,500,502,503,504) or attempt==attempts-1:raise
-        except (URLError,TimeoutError,OSError):
+        except (URLError,TimeoutError,OSError,IncompleteRead):
             if attempt==attempts-1:raise
-        time.sleep(3)
+        if cancel is None:time.sleep(3)
+        elif cancel.wait(3):raise InterruptedError('已取消检索')

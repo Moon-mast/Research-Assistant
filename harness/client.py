@@ -20,6 +20,7 @@ except Exception:  # openai 未安装时保持可 import（构建 client 时才�
     _OpenAIClient = None  # type: ignore[assignment,misc]
 
 from .config import HarnessConfig
+from .model_control import ResearchRequest, StructuredOutputError
 from .tools import Tool
 
 
@@ -57,7 +58,7 @@ class ModelConnectionError(RuntimeError):
     """A redacted, actionable error suitable for desktop task status."""
 
 
-def connection_error_message(error,base_url='',api_key=''):
+def connection_error_message(error,base_url='',api_key='',*,include_retention=True):
     host=urlsplit(str(base_url)).hostname or '模型接口'
     chain=[];current=error
     for _ in range(6):
@@ -86,14 +87,20 @@ def connection_error_message(error,base_url='',api_key=''):
         reason='连接被拒绝，请确认模型服务或代理已启动、地址端口正确'
     else:reason='模型接口连接中断，请检查网络或代理后重试'
     types=' → '.join(dict.fromkeys(type(e).__name__ for e in chain))
-    return f'{reason}（{host}；{types}）。论文和已完成成果保留。'
+    return f'{reason}（{host}；{types}）' + ('。论文和已完成成果保留。' if include_retention else '')
 
 
-def _completion_attempt(client,kwargs,on_delta,direct=False):
+def _completion_attempt(client,kwargs,on_delta,direct=False,control=None):
     if direct:
         # Same configured endpoint/key; no mutation of OS or stored proxy settings.
         with client.with_options(http_client=DefaultHttpxClient(trust_env=False),max_retries=0) as recovered:
-            return _stream_completion(recovered,kwargs,on_delta) if on_delta is not None else recovered.chat.completions.create(**kwargs)
+            return _completion_attempt(recovered,kwargs,on_delta,control=control)
+    if control is not None:
+        with control.transport(client):
+            kwargs['timeout'] = control.check()
+            if on_delta is not None:
+                return _stream_completion(client,kwargs,on_delta,control)
+            return client.chat.completions.create(**kwargs)
     return _stream_completion(client,kwargs,on_delta) if on_delta is not None else client.chat.completions.create(**kwargs)
 
 
@@ -163,6 +170,7 @@ def chat_completion(
     on_delta=None,
     response_format=None,
     on_attempt=None,
+    control: ResearchRequest | None = None,
 ):
     """发起一次 chat.completions 请求，提供 on_delta 时使用流式传输。
 
@@ -185,6 +193,10 @@ def chat_completion(
         # openai 3.x 的 create() 签名严格，未知字段（thinking/output_config 等厂商扩展）
         # 必须走 extra_body 官方透传通道——直接传 kwargs 会 TypeError
         kwargs["extra_body"] = dict(wire_extra)
+
+    # The research wrapper owns all retries, including format fallback and replay.
+    if control is not None:
+        return _completion_attempt(client, kwargs, on_delta, control.direct, control)
 
     attempt = 0
     direct_recovery=False
@@ -238,33 +250,152 @@ class ModelOutputTruncated(PartialStreamError):
     """Completed stream explicitly reported an output limit, not a network failure."""
 
 
-def _stream_completion(client, kwargs, on_delta):
+class UnsupportedResponseFormat(Exception):
+    """Internal signal for explicit response_format rejection only."""
+
+
+def research_completion(client, cfg, job, *, messages, on_delta=None):
+    """Graph question: charge every request; never replay visible output."""
+    control = ResearchRequest(cfg, job)
+    return controlled_completion(client, cfg, control, messages=messages, on_delta=on_delta,
+                                 completion=chat_completion, wire=build_wire_extra)
+
+
+def controlled_completion(client, cfg, control, *, messages, on_delta, completion, wire, response_format=None):
+    """One logical completion; JSON repair calls reuse the same control."""
+    from .structured_output import unsupported_format
+
+    leading = []
+
+    def delta(text):
+        control.check('接收流式响应')
+        if control.buffered:
+            return
+        if not control.emitted:
+            if not text.strip():
+                leading.append(text)
+                return
+            text = ''.join(leading) + text
+            control.emitted = True
+        on_delta(text)
+
+    def send():
+        leading.clear()
+        return completion(client, messages=messages, tools=[], model=cfg.model, temperature=None,
+                          wire_extra=wire(cfg), response_format=response_format, retry_max=0,
+                          on_delta=delta if control.stream else None, control=control)
+
+    if on_delta is not None:
+        control.stream = True
+    while True:
+        try:
+            response = control.attempt(send)
+            control.check('检查模型响应')
+            choices = getattr(response, 'choices', None)
+            if not choices:
+                raise _EmptyResponse()
+            choice = choices[0]
+            finish = getattr(choice, 'finish_reason', None)
+            message = getattr(choice, 'message', None)
+            if getattr(message, 'refusal', None) or finish in ('content_filter', 'refusal'):
+                raise control.error('模型拒答或内容被过滤，请调整问题')
+            if finish == 'length':
+                raise ModelOutputTruncated()
+            if finish not in ('stop', None):
+                raise control.error('模型未正常完成，未提交成果')
+            content = getattr(message, 'content', None)
+            if not isinstance(content, str) or not content.strip():
+                raise _EmptyResponse()
+            return response
+        except StructuredOutputError:
+            raise
+        except ModelOutputTruncated:
+            if control.buffered:
+                raise
+            raise control.error('模型输出达到长度上限，回答未完成') from None
+        except Exception as exc:
+            control.check()
+            status = getattr(exc, 'status_code', None)
+            if response_format and unsupported_format(exc) and control.can_retry:
+                raise UnsupportedResponseFormat() from None
+            kind = _classify_error(exc)
+            if isinstance(exc, _EmptyResponse):
+                kind = 'EMPTY_RESPONSE'
+            elif isinstance(exc, PartialStreamError):
+                kind = 'PARTIAL'
+            elif isinstance(exc, TimeoutError):
+                kind = 'TIMEOUT'
+            elif isinstance(exc, (ModelConnectionError, ConnectionError)):
+                kind = 'TRANSPORT'
+            elif status == 429:
+                kind = 'RATE_LIMIT'
+            elif (status is None or kind == 'SERVER') and 'upstream response stream ended before completion' in str(exc).lower():
+                kind = 'PARTIAL'
+            http = f'HTTP {status} ' if type(status) is int and 100 <= status <= 599 else ''
+            if kind not in ('TRANSPORT', 'TIMEOUT', 'PARTIAL', 'RATE_LIMIT', 'SERVER', 'EMPTY_RESPONSE'):
+                reason = {400: '请求参数无效，请检查模型和输出设置', 401: '认证失败，请检查 API 密钥',
+                          403: '无访问权限', 404: '接口或模型不存在', 422: '模型不支持请求参数'}.get(status)
+                raise control.error(http + (reason or '模型请求失败，请检查接口配置与响应格式')) from None
+            if not control.can_retry:
+                if control.emitted:
+                    raise control.error('流式输出中断，已显示部分回答，未自动重放') from None
+                if kind in ('TRANSPORT', 'TIMEOUT', 'PARTIAL'):
+                    reason = connection_error_message(exc, cfg.base_url, cfg.api_key, include_retention=False)
+                    if kind == 'PARTIAL':
+                        reason = '流式响应中断，未收到完整回答'
+                    raise control.error(http + reason, ModelConnectionError) from None
+                reason = {'RATE_LIMIT': '模型服务限流，请稍后重试', 'SERVER': '模型服务暂不可用，请稍后重试',
+                          'EMPTY_RESPONSE': '模型返回空响应，请检查模型与输出设置'}[kind]
+                raise control.error(http + reason) from None
+            if kind == 'TRANSPORT' and getattr(client, '_harness_direct_recovery', False):
+                control.direct = True
+            # Preserve the original plain retry before switching to buffered SSE.
+            if control.buffered and (kind == 'PARTIAL' or (kind in ('TRANSPORT', 'TIMEOUT') and control.attempts >= 2)):
+                control.stream = True
+                if control.job is not None:
+                    job = control.job
+                    job['transport_recoveries'] = job.get('transport_recoveries', 0) + 1
+                    job['progress'] = control.location + ' · 连接中断，改用缓冲流式恢复当前分块'
+            control.backoff()
+
+
+def _stream_completion(client, kwargs, on_delta, control=None):
     from openai.types.chat import ChatCompletion
     content, calls, finish = [], {}, None
     emitted, reasoning, refused = False, [], []
+    def publish(completion):
+        choices = getattr(completion, 'choices', None)
+        if choices:
+            message = choices[0].message
+            if control and (getattr(message, 'refusal', None) or choices[0].finish_reason in ('content_filter', 'refusal')):
+                raise control.error('模型拒答或内容被过滤，请调整问题')
+            if message.content:
+                on_delta(message.content)
+        return completion
+
     stream = client.chat.completions.create(**kwargs, stream=True)
     response = getattr(stream, "response", None)
+    if control and not control.response and hasattr(stream, 'close'):
+        control.response = stream
     if response is not None and "application/json" in response.headers.get("content-type", ""):
         try:
             response.read()
-            completion = ChatCompletion.model_validate(response.json())
-            if completion.choices and completion.choices[0].message.content:
-                on_delta(completion.choices[0].message.content)
-            return completion
+            return publish(ChatCompletion.model_validate(response.json()))
         finally:
             stream.close()
     # Some compatible providers ignore stream=True and return ordinary JSON.
-    if getattr(stream, "choices", None) and hasattr(stream.choices[0], "message"):
-        message = stream.choices[0].message
-        if message.content:
-            on_delta(message.content)
-        return stream
+    if isinstance(stream, ChatCompletion) or (getattr(stream, 'choices', None) and hasattr(stream.choices[0], 'message')):
+        return publish(stream)
     try:
         for chunk in stream:
+            if control:
+                control.check('接收流式响应')
             if not chunk.choices:
                 continue
             choice = chunk.choices[0]
             delta = choice.delta
+            if control and (getattr(delta, 'refusal', None) or choice.finish_reason in ('content_filter', 'refusal')):
+                raise control.error('模型拒答或内容被过滤，请调整问题')
             if delta.content:
                 content.append(delta.content)
                 emitted = True
@@ -294,9 +425,9 @@ def _stream_completion(client, kwargs, on_delta):
         return ChatCompletion.model_validate({"id": "stream", "object": "chat.completion", "created": 0,
             "model": kwargs["model"], "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
     except Exception as exc:
-        if isinstance(exc,ModelOutputTruncated):raise
+        if isinstance(exc,(ModelOutputTruncated, StructuredOutputError)):raise
         if emitted or calls:
-            raise PartialStreamError(str(exc)) from exc
+            raise PartialStreamError('流式响应中断' if control else str(exc)) from exc
         raise
     finally:
         close = getattr(stream, "close", None)

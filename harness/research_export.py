@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 from xml.sax.saxutils import escape
+from .research_verification import verification_lines
 
 
 def clean(text):
@@ -86,6 +87,7 @@ def export_docx(report, path, image_path=None):
     doc.core_properties.title=clean(report['title']);doc.core_properties.author='';doc.core_properties.subject='科研助手工作成果'
     doc.add_paragraph(clean(report['title']),style='Title')
     for note in report.get('scope',[]):doc.add_paragraph(clean(note))
+    for note in verification_lines(report):doc.add_paragraph(clean(note))
     if image_path and Path(image_path).is_file():doc.add_picture(str(image_path),width=Inches(6.3))
     for part in report['sections']:
         doc.add_heading(clean(part['heading']),level=1)
@@ -140,6 +142,7 @@ def export_pdf(report, path, image_path=None):
     def para(value,style=body):return Paragraph(escape(clean(value)).replace('\n','<br/>'),style)
     content=[para(report['title'],title)]
     content.extend(para(note,small) for note in report.get('scope',[]))
+    content.extend(para(note,small) for note in verification_lines(report))
     if image_path and Path(image_path).is_file():
         from PIL import Image as PILImage
         with PILImage.open(image_path) as im:width,height=im.size

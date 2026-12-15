@@ -1,0 +1,27 @@
+const {run}=require('./reader_test_helper.cjs');
+const assert=require('node:assert/strict');
+const path=require('node:path');
+run(async({page,rpc,id,root})=>{
+  await id('btnResearch').click();await id('researchImport').click();
+  await page.locator('[data-research-paper]').first().waitFor();
+  await page.locator('[data-research-paper]').first().check();
+  await id('researchToTasks').click();await id('researchWorkflow').selectOption('team');
+  await id('researchQuestion').fill('How is GraphWidget evaluated on Dataset A?');
+  await id('researchTeamHint').waitFor();await id('researchEstimate').click();
+  await id('researchPreview').filter({hasText:'7 次模型请求'}).waitFor();
+  assert.equal((await rpc('research_boot')).reports.length,0);
+  await id('researchRun').evaluate(b=>{b.click();b.click();});
+  await id('researchTeamResult').filter({hasText:'协作审查通过'}).waitFor({timeout:20000});
+  const report=(await rpc('research_boot')).reports;
+  assert.equal(report.length,1);
+  assert.equal(report[0].workflow,'team');
+  const data=(await rpc('research_report_open',report[0].id)).report;
+  assert.equal(data.team.steps,5);
+  assert.equal(data.citations[0].page,2);
+  assert.ok((await id('researchTeamResult').innerText()).includes('要求补检'));
+  await page.screenshot({path:path.join(root,'build/reader-tests/research-team.png')});
+  await page.setViewportSize({width:420,height:820});
+  assert.ok(await page.locator('#maskResearch .gx-panel').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await id('researchVerify').click();await id('researchAudit').filter({hasText:'已在库内定位'}).waitFor();
+  console.log('PASS team UI: preview, one submission, planner, feedback search, accepted citation, verification, mobile');
+},{HARNESS_TEST_RESEARCH:'1'}).catch(e=>{console.error(e);process.exitCode=1;});

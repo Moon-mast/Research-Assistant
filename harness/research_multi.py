@@ -1,5 +1,6 @@
 """Thirty-paper local networks, bounded synthesis and dated novelty checks."""
 import copy
+from . import research_checkpoint as checkpoint
 import hashlib
 import json
 import re
@@ -67,7 +68,7 @@ class ResearchMultiMixin:
                 'note':'上面为正常分层调用估算，不含恢复请求；连接重试、JSON 格式恢复与兼容性降级均计入任务总上限，每块最多 3 次实际请求。引用图谱不调用模型。未找到的 Future Work 不会伪称已覆盖。'}
         except (ValueError,TypeError,OSError) as exc:return {'ok':False,'msg':str(exc)}
 
-    def _multi_latest(self,topic):
+    def _multi_latest(self,topic,cancel=None):
         from .research_discovery import ARXIV_ID,ArxivRedirect,build_opener
         from .research_network import fetch_metadata
         params={'search_query':'all:"'+topic.strip().replace('"',' ')+'"','start':0,'max_results':10,'sortBy':'submittedDate','sortOrder':'descending'}
@@ -76,8 +77,9 @@ class ResearchMultiMixin:
             try:
                 with self._research_search_lock:
                     wait=max(0,3-(time.monotonic()-self._research_last_search))
-                    if wait:time.sleep(wait)
-                    try:raw=fetch_metadata('https://'+host+'/api/query?'+urlencode(params),build_opener(ArxivRedirect()),attempts=1)
+                    if wait and cancel is None:time.sleep(wait)
+                    elif wait and cancel.wait(wait):raise InterruptedError('已取消检索')
+                    try:raw=fetch_metadata('https://'+host+'/api/query?'+urlencode(params),build_opener(ArxivRedirect()),attempts=1,cancel=cancel)
                     finally:self._research_last_search=time.monotonic()
                 root=ET.fromstring(raw);ns={'a':'http://www.w3.org/2005/Atom'};rows=[]
                 for entry in root.findall('a:entry',ns):
@@ -90,7 +92,7 @@ class ResearchMultiMixin:
                 errors.append('arXiv 未返回相关结果');break
             except Exception as exc:errors.append(str(exc))
         try:
-            data=json.loads(fetch_metadata('https://huggingface.co/api/papers/search?'+urlencode({'q':topic[:250],'limit':100})))
+            data=json.loads(fetch_metadata('https://huggingface.co/api/papers/search?'+urlencode({'q':topic[:250],'limit':100}),cancel=cancel))
             if not isinstance(data,list):raise ValueError('备用检索返回格式异常')
             rows=[]
             for item in data:
@@ -121,55 +123,83 @@ class ResearchMultiMixin:
                 if not full:return {'report_id':graph_report}
                 core=[{'title':clip_utf8(n['label'],48),'year':n['year'],'in_degree':n['in_degree'],'pagerank':round(n['rank'],5)} for n in sorted(graph['nodes'],key=lambda n:n['rank'],reverse=True)[:3]]
                 context='研究方向：'+str(topic)+'；局部核心候选（不得称为领域权威）：'+json.dumps(core,ensure_ascii=False)
-                prefix=SCHEMA+'\n'+context+'\n请简短概括资料的问题、方法、结果及局限，说明时间演进。最多两段，每段200字，每段最多两条证据。\n资料：'
-                sources=[{'paper_id':p['id'],'paper_title':p['title'],'year':year_of(p),**b} for p in papers for b in p['blocks']]
-                batches=pack_rows(sources,self._research_prompt_limit()-len(prefix.encode('utf-8'))-100);results=[]
-                for index,batch in enumerate(batches,1):
-                    job['progress']=f'综述分块 {index}/{len(batches)} · 已调用 {job.get("model_requests",0)} 次'
-                    payload=self._research_call(prefix+json.dumps(batch,ensure_ascii=False),job)
-                    results.append(validate_report(payload,sources))
-                review=self._research_reduce(results,sources,job,'生成这个局部文献集合的简短综述。'+context) if len(results)>1 else results[0]
-                review['title']='简短综述';review_report=self._save_multi_stage(review,papers,'multi-review',graph,report['scope'],job)
                 if job['cancel'].is_set():return None
-                future,coverage=future_sources(papers);latest_rows=[];check={'topic':topic,'checked_at':time.time(),'status':'disabled','papers':[]}
-                if latest:
-                    job['progress']='检索近期论文摘要，核对已尝试方向'
-                    try:
-                        latest_rows=self._multi_latest(topic);check.update(status=('partial' if latest_rows[0].get('source')=='huggingface-search' else 'completed') if latest_rows else 'no_results',papers=latest_rows)
-                        if latest_rows:check['warning']=latest_rows[0].get('retrieval_note','')
-                    except OSError as exc:check.update(status='failed',error=str(exc))
-                future_result=None
-                if future:
-                    check_status=check['status']
-                    instructions=SCHEMA+'\n'+context+'\n先列出近期工作已尝试的做法，再提出仍需验证的差异方向。依据 Future Work/局限和论文年份，具体写出与近期工作的区别、可行性、验证实验。已有做法不当成新 idea；所有新方向 origin=proposal 且必须引用库内原文。近期证据仅摘要，不能保证新颖性。联网状态：'+check_status+'。最多两段，每段200字。\n资料：'
-                    all_sources=future+latest_rows;pieces=pack_rows(all_sources,self._research_prompt_limit()-len(instructions.encode('utf-8'))-100);parts=[]
-                    for index,batch in enumerate(pieces,1):
-                        job['progress']=f'未来方向与已尝试工作核对 {index}/{len(pieces)}'
-                        checked=validate_report(self._research_call(instructions+json.dumps(batch,ensure_ascii=False),job),all_sources,creative=True)
-                        # Ungrounded proposals are not accepted as research directions.
-                        for section in checked['sections']:section['paragraphs']=[p for p in section['paragraphs'] if p['refs']]
-                        parts.append(checked)
-                    future_result=self._research_reduce(parts,all_sources,job,'综合已尝试做法和差异化的待验证方向，不能宣称已排除所有最新工作。'+context,creative=True) if len(parts)>1 else parts[0]
-                    future_result['title']='未来方向与近期工作核对'
-                    future_result,audits=self._multi_audit(future_result,future+latest_rows,latest_rows,job)
-                    check['audits']=audits
+                saved = checkpoint.load_stage(self, job, 'review')
+                if saved:
+                    review_report = saved['id']
                 else:
-                    future_result={'title':'未来方向','sections':[{'heading':'资料缺口','paragraphs':[{'text':'未检测到明确 Future Work 或局限章节，未据此编造未来方向。','refs':[],'proposal':False}],'table':None,'code':''}],'citations':[],'rejected':0}
-                future_scope=['近期核对状态：'+check['status']+'；检索最多 10 篇摘要，失败时可回退到相关性检索样本，不代表穷尽最新工作。'+check.get('warning',''),'Future Work/局限检测：'+str(sum(r['found'] for r in coverage))+'/'+str(len(coverage))+' 篇；未知年份保持未知。']
-                future_report=self._save_multi_stage(future_result,papers,'multi-future',graph,future_scope,job,check)
-                combined=merge_reports([self._research_report(graph_report),self._research_report(review_report),self._research_report(future_report)],f'{len(papers)} 篇论文图谱 · 综述与未来方向')
-                combined.update(id=uuid.uuid4().hex,workflow='multi-study',paper_ids=[p['id'] for p in papers],citation_graph=graph,
-                    stage_reports=[graph_report,review_report,future_report],scope=report['scope']+future_scope+['逐字引句只保证文本匹配，不保证语义和实验结论正确，请核对全文。','实际模型调用：'+str(job.get('model_requests',0))+'；长文按分块和分层摘要处理。'],latest_check=check,future_coverage=coverage)
+                    prefix=SCHEMA+'\n'+context+'\n请简短概括资料的问题、方法、结果及局限，说明时间演进。最多两段，每段200字，每段最多两条证据。\n资料：'
+                    sources=[{'paper_id':p['id'],'paper_title':p['title'],'year':year_of(p),**b} for p in papers for b in p['blocks']]
+                    batches=pack_rows(sources,self._research_prompt_limit()-len(prefix.encode('utf-8'))-100);results=[]
+                    for index,batch in enumerate(batches,1):
+                        job['progress']=f'综述分块 {index}/{len(batches)} · 已调用 {job.get("model_requests",0)} 次'
+                        prompt = prefix+json.dumps(batch,ensure_ascii=False)
+                        part = checkpoint.load_part(job, 'review', prompt)
+                        if part is None:
+                            part = validate_report(self._research_call(prompt,job),sources)
+                            checkpoint.save_part(job, 'review', prompt, part)
+                        results.append(part)
+                    review=self._research_reduce(results,sources,job,'生成这个局部文献集合的简短综述。'+context) if len(results)>1 else results[0]
+                    review['title']='简短综述';review_report=self._save_multi_stage(review,papers,'multi-review',graph,report['scope'],job)
+                    checkpoint.save_stage(job, 'review', self._research_report(review_report), 1)
                 if job['cancel'].is_set():return None
-                self._research_save(combined);render_citation_graph(graph,self.store.root/'research-images'/(combined['id']+'.png'))
+                saved = checkpoint.load_stage(self, job, 'future')
+                if saved:
+                    future_report = saved['id']
+                    check = saved['latest_check']
+                    coverage = plan['future_coverage']
+                    future_scope = saved['scope']
+                else:
+                    future,coverage=future_sources(papers);latest_rows=[];check={'topic':topic,'checked_at':time.time(),'status':'disabled','papers':[]}
+                    if latest:
+                        job['progress']='检索近期论文摘要，核对已尝试方向'
+                        try:
+                            latest_rows=self._multi_latest(topic,job['cancel']);check.update(status=('partial' if latest_rows[0].get('source')=='huggingface-search' else 'completed') if latest_rows else 'no_results',papers=latest_rows)
+                            if latest_rows:check['warning']=latest_rows[0].get('retrieval_note','')
+                        except OSError as exc:check.update(status='failed',error=str(exc))
+                    future_result=None
+                    if future:
+                        check_status=check['status']
+                        instructions=SCHEMA+'\n'+context+'\n先列出近期工作已尝试的做法，再提出仍需验证的差异方向。依据 Future Work/局限和论文年份，具体写出与近期工作的区别、可行性、验证实验。已有做法不当成新 idea；所有新方向 origin=proposal 且必须引用库内原文。近期证据仅摘要，不能保证新颖性。联网状态：'+check_status+'。最多两段，每段200字。\n资料：'
+                        all_sources=future+latest_rows;pieces=pack_rows(all_sources,self._research_prompt_limit()-len(instructions.encode('utf-8'))-100);parts=[]
+                        for index,batch in enumerate(pieces,1):
+                            job['progress']=f'未来方向与已尝试工作核对 {index}/{len(pieces)}'
+                            prompt = instructions+json.dumps(batch,ensure_ascii=False)
+                            checked = checkpoint.load_part(job, 'future', prompt)
+                            if checked is None:
+                                checked = validate_report(self._research_call(prompt,job),all_sources,creative=True)
+                                checkpoint.save_part(job, 'future', prompt, checked)
+                            # Ungrounded proposals are not accepted as research directions.
+                            for section in checked['sections']:section['paragraphs']=[p for p in section['paragraphs'] if p['refs']]
+                            parts.append(checked)
+                        future_result=self._research_reduce(parts,all_sources,job,'综合已尝试做法和差异化的待验证方向，不能宣称已排除所有最新工作。'+context,creative=True) if len(parts)>1 else parts[0]
+                        future_result['title']='未来方向与近期工作核对'
+                        future_result,audits=self._multi_audit(future_result,future+latest_rows,latest_rows,job)
+                        check['audits']=audits
+                    else:
+                        future_result={'title':'未来方向','sections':[{'heading':'资料缺口','paragraphs':[{'text':'未检测到明确 Future Work 或局限章节，未据此编造未来方向。','refs':[],'proposal':False}],'table':None,'code':''}],'citations':[],'rejected':0}
+                    future_scope=['近期核对状态：'+check['status']+'；检索最多 10 篇摘要，失败时可回退到相关性检索样本，不代表穷尽最新工作。'+check.get('warning',''),'Future Work/局限检测：'+str(sum(r['found'] for r in coverage))+'/'+str(len(coverage))+' 篇；未知年份保持未知。']
+                    future_report=self._save_multi_stage(future_result,papers,'multi-future',graph,future_scope,job,check)
+                    checkpoint.save_stage(job, 'future', self._research_report(future_report), 2)
+                combined_key = [graph_report, review_report, future_report]
+                combined = checkpoint.load_stage(self, job, combined_key)
+                if not combined:
+                    combined=merge_reports([self._research_report(graph_report),self._research_report(review_report),self._research_report(future_report)],f'{len(papers)} 篇论文图谱 · 综述与未来方向')
+                    combined.update(id=uuid.uuid4().hex,workflow='multi-study',paper_ids=[p['id'] for p in papers],citation_graph=graph,
+                        stage_reports=[graph_report,review_report,future_report],scope=report['scope']+future_scope+['逐字引句只保证文本匹配，不保证语义和实验结论正确，请核对全文。','实际模型调用：'+str(job.get('model_requests',0))+'；长文按分块和分层摘要处理。'],latest_check=check,future_coverage=coverage)
+                    if job['cancel'].is_set():return None
+                    self._research_save(combined);render_citation_graph(graph,self.store.root/'research-images'/(combined['id']+'.png'))
+                    checkpoint.save_stage(job, combined_key, combined, 3)
                 exports={}
                 for fmt in ('pdf','docx'):
+                    if job['cancel'].is_set():return None
                     exported=self.research_export(combined['id'],fmt)
                     if not exported['ok']:raise ValueError(exported['msg']+'；已有阶段成果已保存，可手动导出')
                     exports[fmt]=exported['path']
-                combined['auto_exports']=exports;self.store.write('research-reports/'+combined['id'],combined)
+                self._remember_exports(combined,exports)
                 return {'report_id':combined['id'],'exports':exports,'model_requests':job.get('model_requests',0)}
-            return self._research_start('multi-study' if full else 'multi-network',run,ids)
+            spec = ('multi', [ids,topic,latest,full], '多篇综述与未来方向', 3) if full else None
+            return self._research_start('multi-study' if full else 'multi-network',run,ids,spec)
 
     def _multi_graph_report(self,papers,job,coverage=None):
         graph=citation_network(papers);source_map={p['id']:p for p in papers}

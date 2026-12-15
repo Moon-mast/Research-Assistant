@@ -247,6 +247,29 @@ class ResearchCheck(PaperCheck):
         table=report['sections'][0]['table'];self.assertEqual(table['columns'],['原文','译文'])
         self.assertIn('$a+b=c$',table['rows'][0]['cells'][1]);self.assertIn('print(1)',table['rows'][0]['cells'][1])
 
+    def test_translation_keeps_boundary_formulas_short_blocks_and_original_spacing(self):
+        row=self.b._paper_record(self.ident)
+        raw='a'*993+' $$z=x² +  y$$\nEnd.'
+        row['blocks'][0]['text']=raw
+        row['blocks'][1]['text']='Ⅱ'
+        self.b._paper_save(row)
+        report=self.run_report('translate',language='中英对照')
+        rows=[r['cells'] for s in report['sections'] for r in s['table']['rows']]
+        self.assertEqual(''.join(c[0] for c in rows),raw+'Ⅱ')
+        self.assertTrue(any('$$z=x² +  y$$' in c[1] for c in rows))
+        self.assertFalse(any('PRESERVE_' in c[1] for c in rows))
+        self.assertEqual(rows[-1][0],'Ⅱ')
+
+    def test_translation_rejects_partially_valid_results(self):
+        def reply(prompt):
+            result=json.loads(model_answer(prompt))
+            result['sections'][0]['paragraphs'][-1]['text']='a'*12001
+            return result
+        with patch.object(self.b,'_paper_json',side_effect=reply):
+            job=self.wait_research(self.b.research_run('translate',[self.ident])['job_id'])
+        self.assertEqual(job['status'],'failed',job)
+        self.assertFalse(self.b.research_boot()['reports'])
+
     def test_false_quote_is_rejected(self):
         source={'paper_id':self.ident,'paper_title':'paper',**self.b._paper_record(self.ident)['blocks'][0]}
         payload={'title':'bad','sections':[{'heading':'bad','paragraphs':[{'text':'invented','evidence':[{'paper_id':self.ident,'block_id':source['id'],'quote':'nonexistent quote'}]}]}]}

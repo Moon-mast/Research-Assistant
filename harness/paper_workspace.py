@@ -12,6 +12,9 @@ import threading
 import time
 import unicodedata
 import uuid
+from . import research_checkpoint as checkpoint
+from .research_identity import with_paper_identity
+from .paper_reading import PaperReadingMixin
 
 KINDS = ("question", "method", "module", "formula", "setup", "result", "conclusion", "assumption", "limitation")
 RELATIONS = ("proposes", "contains", "uses", "evaluates", "reports", "supports", "limits", "assumes", "compares")
@@ -91,7 +94,7 @@ def merge_extraction(payload, blocks, graph):
     return rejected
 
 
-class PaperWorkspaceMixin:
+class PaperWorkspaceMixin(PaperReadingMixin):
     def _init_papers(self):
         self._paper_jobs = {}
         self._paper_server = None
@@ -107,7 +110,9 @@ class PaperWorkspaceMixin:
             for ident in pending:
                 if not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{32}", ident):
                     continue
-                paths = [self.store.root / "paper-files" / (ident + ".pdf"), self.store.root / "papers" / (ident + ".json")]
+                paths = [self.store.root / "paper-files" / (ident + ".pdf"), self.store.root / "papers" / (ident + ".json"),
+                         self.store.root / "paper-reading" / (ident + ".json"),
+                         self.store.root / "paper-layout" / (ident + ".json")]
                 try:
                     for path in paths:
                         path.resolve().relative_to(self.store.root.resolve())
@@ -128,7 +133,37 @@ class PaperWorkspaceMixin:
         record = self.store.read("papers/" + ident, None)
         if record is None:
             raise ValueError("论文不存在，请重新导入")
-        return record
+        if (not isinstance(record,dict) or record.get('id',ident)!=ident or not isinstance(record.get('blocks'),list)
+                or type(record.get('pages')) is not int or record['pages']<1):
+            raise ValueError('论文记录损坏，请核对本地副本')
+        # Older imports can lack edit revisions and block IDs. Derive stable
+        # read-only defaults and never write a migration just because a paper opened.
+        record.setdefault('id',ident)
+        if not record.get('revision'):
+            record['revision']=checkpoint.digest([ident,record['blocks'],record.get('graph')])[:32]
+        record.setdefault('blank_pages',[])
+        known=set()
+        missing=[]
+        counts={}
+        for block in record['blocks']:
+            if (not isinstance(block,dict) or type(block.get('page')) is not int
+                    or not 1<=block['page']<=record['pages'] or not isinstance(block.get('text'),str)):
+                raise ValueError('论文正文或页码损坏，请核对本地副本')
+            page=block['page']
+            counts[page]=counts.get(page,0)+1
+            block_id=block.get('id')
+            if block_id is None or block_id=='':
+                missing.append((block,page,counts[page]))
+            elif not isinstance(block_id,str) or block_id in known:
+                raise ValueError('正文片段编号无效或重复，无法准确定位原文')
+            else:
+                known.add(block_id)
+        for block,page,number in missing:
+            while f'p{page}b{number}' in known:
+                number+=1
+            block['id']=f'p{page}b{number}'
+            known.add(block['id'])
+        return with_paper_identity(record)
 
     def _paper_save(self, record):
         with self.store.lock:
@@ -184,8 +219,7 @@ class PaperWorkspaceMixin:
                     "blocks": blocks, "blank_pages": blank, "chars": chars, "graph": None, "revision": uuid.uuid4().hex,
                     "ocr_pages":extracted["ocr_pages"], "ocr_errors":extracted["ocr_errors"],
                     "metadata": {"title":str((reader.metadata or {}).get("/Title", "") or ""), "authors":str((reader.metadata or {}).get("/Author", "") or "")}}
-                arxiv = re.search(r"(\d{4}\.\d{4,5})(?:v(\d+))?", source.stem)
-                if arxiv: record.update(arxiv_id=arxiv[1], version=int(arxiv[2] or 0))
+                record = with_paper_identity(record, filename=source.stem)
                 self._paper_save(record)
             return {"ok": True, "id": ident, "existing": False, "ocr_pages":extracted["ocr_pages"], "ocr_errors":extracted["ocr_errors"]}
         except Exception as exc:
@@ -245,12 +279,25 @@ class PaperWorkspaceMixin:
                 threading.Thread(target=self._paper_server.serve_forever, daemon=True, name="paper-reader").start()
             return f"http://127.0.0.1:{self._paper_server.server_port}/{self._paper_reader_token}/{ident}.pdf"
 
-    def paper_open(self, ident):
+    def paper_open(self, ident, known_revision=''):
         try:
             row = self._paper_record(ident)
             with self._lock:
                 active = next((j["id"] for j in self._paper_jobs.values() if j["paper_id"] == ident and j["status"] in ("running", "cancelling")), "")
-            return {"ok": True, "paper": row, "pdf_url": self._paper_pdf_url(ident), "job_id": active}
+            state = {"ok": True, "job_id": active, "reader": self._reader_info(row),
+                     "checkpoint": next(iter(self._resume_list(ident)), None)}
+            if known_revision and known_revision == row['revision']:
+                # A job just ended. Keep the existing DOM and avoid copying a whole
+                # book through the webview bridge just to update the resume buttons.
+                return {**state, "unchanged": True}
+            from .paper_navigation import navigation
+            key = (ident, row['revision'])
+            cached = getattr(self, '_reader_index', None)
+            if not cached or cached[0] != key:
+                path = self.store.root / 'paper-files' / (ident + '.pdf')
+                cached = (key, navigation(row, path))
+                self._reader_index = cached
+            return {**state, "paper": row, "navigation": cached[1], "pdf_url": self._paper_pdf_url(ident)}
         except (ValueError, OSError) as exc:
             return {"ok": False, "msg": str(exc)}
 
@@ -274,6 +321,7 @@ class PaperWorkspaceMixin:
                     raise ValueError("科研助手正在使用该论文，请先结束任务")
                 if any(j["paper_id"] == ident and j["status"] in ("running", "cancelling") for j in self._paper_jobs.values()):
                     raise ValueError("该论文有任务正在执行，请结束后再删除图谱")
+                self._drop_checkpoints(ident, graph_only=True)
                 record.update(graph=None, questions=[], revision=uuid.uuid4().hex)
                 self._paper_save(record)
                 for key in list(self._paper_jobs):
@@ -294,6 +342,9 @@ class PaperWorkspaceMixin:
                     raise ValueError("科研助手正在使用该论文，请先结束任务")
                 if any(j["paper_id"] == ident and j["status"] in ("running", "cancelling") for j in self._paper_jobs.values()):
                     raise ValueError("该论文仍有任务执行中，请结束后再删除")
+                self._drop_checkpoints(ident)
+                self._reader_index = None
+                self._retrieval_cache.clear()
                 # Confirmed deletion intent survives a crash; all targets derive from the validated ID.
                 pending = self.store.read("paper_deletions", [])
                 self.store.write("paper_deletions", list(dict.fromkeys(pending + [ident])))
@@ -330,9 +381,15 @@ class PaperWorkspaceMixin:
         reserve_request(job)
         with structured_scope(job,kind):return self._paper_json(prompt)
 
-    def _paper_start_job(self, ident, action, run):
+    def _paper_start_job(self, ident, action, run, spec=None):
         self._paper_record(ident)
         with self._lock:
+            if any(ident in j.get('paper_ids',()) and j['action']=='ocr' and j['status'] in ('running','cancelling')
+                   for j in self._research_jobs.values()):
+                return {'ok':False,'msg':'该论文正在补做 OCR，请稍后再试'}
+            if action=='generate' and any(ident in j.get('paper_ids',()) and j['status'] in ('running','cancelling')
+                                          for j in self._research_jobs.values()):
+                return {'ok':False,'msg':'科研助手正在使用该论文，请先结束任务再生成理解图'}
             if any(j["paper_id"] == ident and j["status"] in ("running", "cancelling") for j in self._paper_jobs.values()):
                 return {"ok": False, "msg": "该论文有任务正在执行，请等待完成或取消"}
             for key in list(self._paper_jobs):
@@ -342,22 +399,25 @@ class PaperWorkspaceMixin:
                 return {"ok": False, "msg": "最多同时分析两篇论文，请稍候"}
             job = {"id": uuid.uuid4().hex, "paper_id": ident, "action": action, "status": "running",
                    "progress": "准备中", "answer": "", "cancel": threading.Event()}
+            checkpoint.attach(self, job, spec)
             self._paper_jobs[job["id"]] = job
         def work():
             try:
                 result = run(job)
                 with self._lock:
-                    job.update(status="cancelled" if job["cancel"].is_set() else "completed", result=result)
+                    job.update(status="completed" if result is not None else "cancelled", result=result)
+                    checkpoint.finish(job)
             except Exception as exc:
                 with self._lock:
                     job.update(status="cancelled" if job["cancel"].is_set() else "failed", error=str(exc))
+                    checkpoint.finish(job)
         threading.Thread(target=work, daemon=True, name="paper-" + action).start()
         return {"ok": True, "job_id": job["id"]}
 
     def paper_job(self, ident):
         with self._lock:
             job = self._paper_jobs.get(ident)
-            return {"ok": True, "job": {k: copy.deepcopy(v) for k, v in job.items() if k != "cancel"}} if job else {"ok": False, "msg": "任务已失效，请重新打开论文"}
+            return {"ok": True, "job": {k: copy.deepcopy(v) for k, v in job.items() if k != "cancel" and not k.startswith("_")}} if job else {"ok": False, "msg": "任务已失效，请重新打开论文"}
 
     def paper_cancel(self, ident):
         with self._lock:
@@ -365,7 +425,7 @@ class PaperWorkspaceMixin:
             if not job or job["status"] not in ("running", "cancelling"):
                 return {"ok": False, "msg": "任务已经结束"}
             job["cancel"].set(); job["status"] = "cancelling"
-            return {"ok": True, "msg": "已请求取消，等待当前模型请求结束；原有图谱保留"}
+            return {"ok": True, "msg": "已请求取消，等待当前操作结束；已保存内容保留"}
 
     def paper_generate(self, ident):
         try:
@@ -381,14 +441,20 @@ class PaperWorkspaceMixin:
                         "节点 kind 可选 " + ",".join(KINDS) + "；关系 relation 可选 " + ",".join(RELATIONS) + "。"
                         "每个节点和关系必须附 evidence:[{block_id,quote}]，quote 必须逐字来自相应原文，不能用省略号。"
                         "label和description用中文。关系 level 是 explicit（原文明示）或 inferred（跨段归纳，至少两段证据）。"
-                        '输出结构示例：{"nodes":[{"id":"n1","kind":"method","label":"中文概念","description":"说明","evidence":[{"block_id":"提供的块ID","quote":"原文引句"}]}],"edges":[{"source":"n1","target":"n2","relation":"supports","level":"explicit","description":"说明","evidence":[]}]}。' 
+                        '输出结构示例：{"nodes":[{"id":"n1","kind":"method","label":"中文概念","description":"说明","evidence":[{"block_id":"提供的块ID","quote":"原文引句"}]}],"edges":[{"source":"n1","target":"n2","relation":"supports","level":"explicit","description":"说明","evidence":[]}]}。'
                         "片段里没有提到的内容不要猜测；支持关系不等于因果证明。\n资料：" + json.dumps(chunk, ensure_ascii=False))
-                    payload = self._paper_json_for_job(prompt,job,'nodes')
+                    payload = checkpoint.load_part(job, 'nodes', prompt)
+                    cached = payload is not None
+                    if not cached:
+                        payload = self._paper_json_for_job(prompt,job,'nodes')
                     if job["cancel"].is_set(): return None
                     # All blocks are available for preserving earlier evidence; newly proposed quotations
                     # must still come only from this chunk.
                     local_graph = {"nodes": [], "edges": []}
-                    graph["rejected"] += merge_extraction(payload, {b["id"]: b for b in chunk}, local_graph)
+                    rejected = merge_extraction(payload, {b["id"]: b for b in chunk}, local_graph)
+                    graph["rejected"] += rejected
+                    if not cached and not rejected:
+                        checkpoint.save_part(job, 'nodes', prompt, payload, progress=index)
                     graph["nodes"].extend(local_graph["nodes"]); graph["edges"].extend(local_graph["edges"])
                 if not graph["nodes"]:
                     raise ValueError("没有生成带有效原文引句的节点；原图保留，请检查解析文本或换模型重试")
@@ -422,10 +488,13 @@ class PaperWorkspaceMixin:
                 with self._lock:
                     if job["cancel"].is_set(): return None
                     current = self._paper_record(ident)
+                    if current['revision'] != record['revision']:
+                        raise ValueError('论文或图谱在生成期间发生变化，已保留原图')
                     current.update(graph=graph, revision=uuid.uuid4().hex)
                     self._paper_save(current)
                 return {"nodes": len(graph["nodes"]), "edges": len(graph["edges"]), "rejected": graph["rejected"]}
-            return self._paper_start_job(ident, "generate", run)
+            return self._paper_start_job(ident, "generate", run,
+                ('graph', [ident], '理解图 · ' + record['title'], len(chunks)))
         except Exception as exc:
             return {"ok": False, "msg": str(exc)}
 
@@ -459,7 +528,7 @@ class PaperWorkspaceMixin:
 
     def paper_question(self, ident, question, item_type="node", item_id=""):
         try:
-            from .client import chat_completion, build_wire_extra
+            from .client import research_completion
             from .config import HarnessConfig
             record = self._paper_record(ident)
             graph = record.get("graph")
@@ -482,9 +551,9 @@ class PaperWorkspaceMixin:
                         if not job["cancel"].is_set(): job["answer"] += text
                 with self._lock: job["progress"] = "依据选中内容与一跳关联证据回答"
                 with self._media_client() as client:
-                    response = chat_completion(client, messages=[{"role": "system", "content": SYSTEM + "只依据提供的证据回答；逐项用 [E1] 等引用标记。证据不足就说明，不得假装阅读未提供的全文。图谱语义尚可能有误，人工核验状态不是绝对真理。"},
+                    response = research_completion(client, cfg, job, messages=[{"role": "system", "content": SYSTEM + "只依据提供的证据回答；逐项用 [E1] 等引用标记。证据不足就说明，不得假装阅读未提供的全文。图谱语义尚可能有误，人工核验状态不是绝对真理。"},
                         {"role": "user", "content": json.dumps({"question": question, "selected": chosen, "related": context, "sources": sources}, ensure_ascii=False)}],
-                        tools=[], model=cfg.model, temperature=None, wire_extra=build_wire_extra(cfg), on_delta=delta, retry_max=1)
+                        on_delta=delta)
                 answer = response.choices[0].message.content or ""
                 refs = set(re.findall(r"\[(E\d+)\]", answer))
                 valid = {s["ref"] for s in sources}

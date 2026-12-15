@@ -27,32 +27,38 @@ class ArxivRedirect(HTTPRedirectHandler):
 
 
 class ResearchDiscoveryMixin:
+    def _arxiv_candidates(self, query, newest, cancel=None):
+        params={'search_query':'all:"'+query.strip().replace('"',' ')+'"','start':0,'max_results':10,'sortBy':'submittedDate' if newest else 'relevance','sortOrder':'descending'}
+        failures=[]
+        for host in ('export.arxiv.org','arxiv.org'):
+            try:
+                with self._research_search_lock:
+                    pause=max(0,3-(time.monotonic()-self._research_last_search))
+                    if pause and cancel is None:time.sleep(pause)
+                    elif pause and cancel.wait(pause):raise InterruptedError('检索已取消')
+                    try:raw=fetch_metadata('https://'+host+'/api/query?'+urlencode(params),build_opener(ArxivRedirect()),cancel=cancel)
+                    finally:self._research_last_search=time.monotonic()
+                break
+            except InterruptedError:raise
+            except Exception as exc:failures.append(str(exc))
+        else:raise OSError('两个 arXiv 地址均未连接成功；请检查网络或代理后重试。'+failures[-1])
+        root=ET.fromstring(raw);ns={'a':'http://www.w3.org/2005/Atom'};items=[]
+        feedback=self.store.read('research_feedback',{})
+        for entry in root.findall('a:entry',ns):
+            uri=entry.findtext('a:id','',ns);ident=uri.split('/abs/')[-1]
+            if not ARXIV_ID.fullmatch(ident):continue
+            item={'id':ident,'title':' '.join(entry.findtext('a:title','',ns).split()),'abstract':' '.join(entry.findtext('a:summary','',ns).split()),
+                  'authors':[a.findtext('a:name','',ns) for a in entry.findall('a:author',ns)],'published':entry.findtext('a:published','',ns)[:10],
+                  'url':'https://arxiv.org/abs/'+ident,'pdf_url':'https://arxiv.org/pdf/'+ident,'feedback':feedback.get(ident,0),
+                  'comment':entry.findtext('{http://arxiv.org/schemas/atom}comment',''),
+                  'links':[link.get('href','') for link in entry.findall('a:link',ns)]}
+            items.append(item)
+        return items
+
     def research_search(self, query, newest=False, code_first=True):
         try:
             if not isinstance(query,str) or not query.strip() or len(query)>300:raise ValueError('请输入不超过 300 字的主题或论文名')
-            params={'search_query':'all:"'+query.strip().replace('"',' ')+'"','start':0,'max_results':10,'sortBy':'submittedDate' if newest else 'relevance','sortOrder':'descending'}
-            failures=[]
-            for host in ('export.arxiv.org','arxiv.org'):
-                try:
-                    with self._research_search_lock:
-                        pause=max(0,3-(time.monotonic()-self._research_last_search))
-                        if pause:time.sleep(pause)
-                        try:raw=fetch_metadata('https://'+host+'/api/query?'+urlencode(params),build_opener(ArxivRedirect()))
-                        finally:self._research_last_search=time.monotonic()
-                    break
-                except Exception as exc:failures.append(str(exc))
-            else:raise OSError('两个 arXiv 地址均未连接成功；请检查网络或代理后重试。'+failures[-1])
-            root=ET.fromstring(raw);ns={'a':'http://www.w3.org/2005/Atom'};items=[]
-            feedback=self.store.read('research_feedback',{})
-            for entry in root.findall('a:entry',ns):
-                uri=entry.findtext('a:id','',ns);ident=uri.split('/abs/')[-1]
-                if not ARXIV_ID.fullmatch(ident):continue
-                item={'id':ident,'title':' '.join(entry.findtext('a:title','',ns).split()),'abstract':' '.join(entry.findtext('a:summary','',ns).split()),
-                      'authors':[a.findtext('a:name','',ns) for a in entry.findall('a:author',ns)],'published':entry.findtext('a:published','',ns)[:10],
-                      'url':'https://arxiv.org/abs/'+ident,'pdf_url':'https://arxiv.org/pdf/'+ident,'feedback':feedback.get(ident,0),
-                      'comment':entry.findtext('{http://arxiv.org/schemas/atom}comment',''),
-                      'links':[link.get('href','') for link in entry.findall('a:link',ns)]}
-                self._research_search_cache[ident]=item;items.append(item)
+            items=self._arxiv_candidates(query,newest)
             with self.store.lock:
                 self.store.write('research_candidates',{'query':query,'items':items,'newest':bool(newest),'fetched_at':time.time()})
             result=self.research_recommend(code_first)
@@ -104,19 +110,23 @@ class ResearchDiscoveryMixin:
                     return {'ok':True,**cache,'cached':True,'stale':True,'warning':'更新失败，显示旧缓存：'+str(exc)}
                 return {'ok':False,'msg':'每周热门获取失败：'+str(exc)}
 
+    def _interest_library(self):
+        library=[]
+        for item in self.papers_list()['items']:
+            try:
+                p=self._paper_record(item['id']);blocks=[];size=0
+                for block in p.get('blocks',[]):
+                    if size>=18000:break
+                    text=block['text'][:18000-size];blocks.append({'text':text,'page':block['page']});size+=len(text)
+                library.append({'id':p['id'],'title':p['title'],'arxiv_id':p.get('arxiv_id'),
+                                'text':(p['title']+' ')*3+' '.join(b['text'] for b in blocks),'blocks':blocks})
+            except (ValueError,OSError):continue
+        return library
+
     def research_recommend(self, code_first=True):
         try:
             candidates=self.store.read('research_candidates',{'items':[],'query':''})
-            library=[]
-            for item in self.papers_list()['items']:
-                try:
-                    p=self._paper_record(item['id']);blocks=[];size=0
-                    for block in p.get('blocks',[]):
-                        if size>=18000:break
-                        text=block['text'][:18000-size];blocks.append({'text':text,'page':block['page']});size+=len(text)
-                    library.append({'id':p['id'],'title':p['title'],'arxiv_id':p.get('arxiv_id'),
-                                    'text':(p['title']+' ')*3+' '.join(b['text'] for b in blocks),'blocks':blocks})
-                except (ValueError,OSError):continue
+            library=self._interest_library()
             items=rank_candidates(candidates['items'],library,candidates.get('query',''),
                                   self.store.read('research_feedback',{}),self.store.read('research_engagement',{}),bool(code_first))
             with self._lock:self._research_search_cache={i['id']:i for i in self.store.read('research_weekly',{}).get('items',[])+items}
@@ -150,7 +160,9 @@ class ResearchDiscoveryMixin:
         return {'ok':True,'feedback':vote,'clicks':state.get('clicks',0)}
 
     def research_download(self, ids):
-        if not isinstance(ids,list) or not 1<=len(ids)<=10 or any(i not in self._research_search_cache for i in ids):return {'ok':False,'msg':'请先搜索并选择 1–10 篇结果'}
+        with self._lock:
+            candidates=dict(self._research_search_cache)
+        if not isinstance(ids,list) or not 1<=len(ids)<=10 or any(i not in candidates for i in ids):return {'ok':False,'msg':'请先搜索并选择 1–10 篇结果'}
         def run(job):
             imported=[];errors=[]
             for index,ident in enumerate(ids,1):
@@ -168,7 +180,7 @@ class ResearchDiscoveryMixin:
                         finally:self._research_last_search=time.monotonic()
                     result=self.paper_import(str(path),research=True,cancel=job['cancel'],progress=lambda page,total,ocr:job.update(progress=f'导入下载论文 · 第 {page}/{total} 页'+(' · 本机 OCR' if ocr else '')))
                     if not result['ok']:raise ValueError(result['msg'])
-                    record=self._paper_record(result['id']);source=self._research_search_cache[ident]
+                    record=self._paper_record(result['id']);source=candidates[ident]
                     match=re.search(r'v(\d+)$',ident)
                     record.update(title=source['title'],arxiv_id=re.sub(r'v\d+$','',ident),version=int(match[1]) if match else 0,
                                   metadata={'title':source['title'],'authors':', '.join(source['authors'])},source_url=source['url'],published=source['published'])
@@ -178,59 +190,29 @@ class ResearchDiscoveryMixin:
             return {'imported':imported,'errors':errors}
         return self._research_start('download',run)
 
-    def research_csv_choose(self):
+    def research_csv_choose(self, chart_type='auto'):
         try:
             import webview
             paths=webview.windows[0].create_file_dialog(webview.OPEN_DIALOG,allow_multiple=False,file_types=('CSV (*.csv)',))
-            return self.research_csv(str(paths[0])) if paths else {'ok':True,'cancelled':True}
+            return self.research_csv(str(paths[0]),chart_type) if paths else {'ok':True,'cancelled':True}
         except Exception as exc:return {'ok':False,'msg':str(exc)}
 
-    def research_csv(self, path):
+    def research_csv(self, path, chart_type='auto'):
         try:
-            from PIL import Image,ImageDraw,ImageFont
-            source=Path(path)
-            if source.suffix.lower()!='.csv' or source.stat().st_size>4*1024*1024:raise ValueError('请选择不超过 4 MB 的 UTF-8 CSV')
-            text=source.read_text(encoding='utf-8-sig');reader=csv.reader(StringIO(text));header=next(reader)
-            if not 2<=len(header)<=12:raise ValueError('CSV 需包含标签列和 1–11 个数据列')
-            rows=list(reader)
-            if len(rows)>50000:raise ValueError('CSV 超过 50000 行，请先筛选')
-            numeric=[]
-            for col in range(1,len(header)):
-                values=[]
-                for row in rows:
-                    try:value=float(row[col]);values.append(value if math.isfinite(value) else None)
-                    except (ValueError,IndexError):values.append(None)
-                if any(v is not None for v in values):numeric.append((col,values))
-            if not numeric:raise ValueError('没有可绘制的数值列')
-            numeric=numeric[:5];display=rows[:30];numbers=[v for _,values in numeric for v in values[:30] if v is not None]
-            if not numbers:raise ValueError('前 30 行没有可绘制数值')
-            report={'title':source.stem+' 数据分析','workflow':'csv','paper_ids':[], 'citations':[],
-                    'scope':[f'数据来源：用户导入的 {source.name}。统计使用全部 {len(rows)} 行，折线图按原始行序展示前 {len(display)} 行，不推断因果或趋势。']}
-            stats=[]
-            for col,values in numeric:
-                valid=[v for v in values if v is not None];stats.append({'cells':[header[col],str(len(valid)),f'{min(valid):.6g}',f'{max(valid):.6g}',f'{sum(valid)/len(valid):.6g}'],'refs':[]})
-            report['sections']=[{'heading':'描述性统计','paragraphs':[{'text':'空值、非数值和非有限数不参与统计；最多绘制前五个数值列。','refs':[],'proposal':False}],
-                'table':{'columns':['指标','有效数量','最小值','最大值','均值'],'rows':stats},'code':''}]
-            self._research_save(report)
-            image=Image.new('RGB',(1200,650),'white');draw=ImageDraw.Draw(image);font=ImageFont.truetype('C:/Windows/Fonts/msyh.ttc',20)
-            lo,hi=min(numbers),max(numbers)
-            if lo==hi:lo-=1;hi+=1
-            draw.line((90,80,90,530,1140,530),fill='#666666',width=2)
-            for i in range(6):
-                y=530-i*90;value=lo+(hi-lo)*i/5;draw.line((90,y,1140,y),fill='#dddddd');draw.text((8,y-10),f'{value:.4g}',fill='#444444',font=font)
-            colors=['#376b9f','#4f8560','#b67a2d','#985c95','#a65252']
-            for series,(col,values) in enumerate(numeric):
-                last=None
-                for i,value in enumerate(values[:30]):
-                    if value is None:last=None;continue
-                    point=(90+i*1050/max(1,len(display)-1),530-(value-lo)*450/(hi-lo))
-                    if last:draw.line((last,point),fill=colors[series],width=3)
-                    draw.ellipse((point[0]-3,point[1]-3,point[0]+3,point[1]+3),fill=colors[series]);last=point
-                draw.text((90+series*205,590),header[col][:12],fill=colors[series],font=font)
-            for i in range(0,len(display),max(1,len(display)//8)):
-                label=display[i][0] if display[i] else str(i+1);draw.text((80+i*1050/max(1,len(display)-1),540),str(label)[:8],fill='#333333',font=font)
-            folder=self.store.root/'research-images';folder.mkdir(parents=True,exist_ok=True);target=folder/(report['id']+'.png');image.save(target)
-            return {'ok':True,'report_id':report['id']}
+            from .research_charts import build_chart
+            report,image=build_chart(path,chart_type)
+            report['id']=uuid.uuid4().hex
+            folder=self.store.root/'research-images'
+            target=folder/(report['id']+'.png')
+            with image:
+                folder.mkdir(parents=True,exist_ok=True)
+                try:
+                    image.save(target)
+                    self._research_save(report)
+                except Exception:
+                    target.unlink(missing_ok=True)
+                    raise
+            return {'ok':True,'report_id':report['id'],'chart_type':report['chart_type']}
         except Exception as exc:return {'ok':False,'msg':'CSV 分析失败：'+str(exc)}
 
     def research_image(self, ident):

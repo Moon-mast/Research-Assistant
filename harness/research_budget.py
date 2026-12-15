@@ -1,5 +1,6 @@
 """Bound model input sizes and count calls across map/reduce stages."""
 import copy
+from . import research_checkpoint as checkpoint
 import json
 
 MAX_PAPERS=30
@@ -19,12 +20,12 @@ def segments(text,limit=1000):
     if current:yield ''.join(current)
 
 
-def pack_rows(rows,limit=5000):
+def pack_rows(rows,limit=5000,*,splitter=segments):
     batches=[];current=[];size=2
     for original in rows:
         text=original['text']
         # Preserve every character in separate evidence-bearing segments.
-        for part in segments(text):
+        for part in splitter(text):
             row={k:original[k] for k in ('paper_id','id','page')}
             row.update(paper_title=clip_utf8(original.get('paper_title',''),120),text=part)
             for field in ('year','published','kind'):
@@ -100,8 +101,11 @@ class ResearchBudgetMixin:
             next_reports=[]
             for index,batch in enumerate(batches,1):
                 job['progress']=f'分层综合 {level+1} · {index}/{len(batches)}'
-                payload=self._research_call(prefix+json.dumps(batch,ensure_ascii=False),job)
-                checked=validate_report(payload,sources,creative)
+                prompt = prefix+json.dumps(batch,ensure_ascii=False)
+                checked = checkpoint.load_part(job, 'reduce', prompt)
+                if checked is None:
+                    checked = validate_report(self._research_call(prompt,job),sources,creative)
+                    checkpoint.save_part(job, 'reduce', prompt, checked)
                 if not checked['sections']:raise ValueError('综合结果没有有效原文证据')
                 next_reports.append(checked)
             if len(next_reports)==1:return next_reports[0]

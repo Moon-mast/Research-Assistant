@@ -20,8 +20,23 @@ const assert=require('node:assert/strict'),{spawn}=require('node:child_process')
   await page.locator('#researchNetworkToReport').click();await page.getByRole('button',{name:'打开已生成的 Word',exact:true}).waitFor();const reports=(await rpc('research_boot')).reports;const final=reports.find(r=>r.workflow==='multi-study');assert.ok(final);assert.equal(await page.locator('#researchNetworkSnapshot option').count(),3);await page.locator('[data-research-tab=network]').click();await page.locator('#researchNetworkCleanup').click();await page.waitForFunction(()=>document.body.textContent.includes('没有可清理的重复图谱'));
   const saved=(await rpc('research_report_open',final.id)).report;assert.equal(saved.latest_check.status,'completed');assert.equal(saved.future_coverage.length,20);assert.ok(fs.existsSync(saved.auto_exports.pdf));assert.ok(fs.existsSync(saved.auto_exports.docx));
   await page.evaluate(()=>fetch('/test/restart',{method:'POST',body:'{}'}));await page.reload();await page.waitForFunction(()=>document.querySelector('.gx-footnote').textContent.includes('模型已接入'));await page.locator('#btnResearch').click();await page.locator('[data-research-tab=network]').click();await page.locator('#researchNetworkSnapshot').selectOption(final.id);await page.waitForFunction(()=>document.querySelectorAll('#researchNetworkCanvas svg circle').length===20);
-  const legacy={nodes:saved.citation_graph.nodes.map(n=>({id:n.id,label:n.label,rank:n.rank,in_degree:n.in_degree})),edges:saved.citation_graph.edges,note:'Historical local graph'};
-  await page.evaluate(g=>window.createResearchNetwork({rpc:()=>Promise.resolve({ok:true}),openPaper:()=>{}}).render(g,{}),legacy);assert.ok((await page.locator('#researchNetworkInfo').textContent()).includes('历史图谱'));
+  const legacy={nodes:saved.citation_graph.nodes.map(n=>({id:n.id,label:n.label,rank:n.rank,in_degree:n.in_degree})),edges:saved.citation_graph.edges.map(({block_id,...edge})=>edge),note:'Historical local graph'};
+  // Load a pre-block-ID snapshot through the real report and workspace handlers.
+  await page.route('**/bridge/research_report_open',route=>route.fulfill({json:{ok:true,report:{...saved,citation_graph:legacy}}}),{times:1});
+  await page.locator('#researchNetworkSnapshot').selectOption(final.id);
+  await page.locator('#researchNetworkInfo').filter({hasText:'历史图谱'}).waitFor();
+  const edge=legacy.edges[0],source=await rpc('paper_open',edge.source);
+  await page.locator('#researchNetworkCanvas svg line').first().click();
+  const evidence=page.locator('#researchNetworkEvidence');
+  assert.ok((await evidence.textContent()).includes(`第 ${edge.page} 页`));
+  assert.equal(await evidence.locator('.paper-source-text').textContent(),edge.quote);
+  await evidence.getByRole('button',{name:'查看引用原页',exact:true}).click();
+  await page.locator('#maskPapers.open #paperEvidence mark').waitFor();
+  assert.equal(await page.locator('#paperTitle').textContent(),source.paper.title);
+  assert.equal(await page.locator('#paperPage').inputValue(),String(edge.page));
+  assert.equal(await page.locator('#paperPdf').getAttribute('src'),source.pdf_url+`?readerPage=${edge.page}#page=${edge.page}&view=FitH`);
+  assert.equal(await page.locator('#paperEvidence mark').textContent(),edge.quote.normalize('NFKC').replace(/\s+/g,' ').trim());
+  await page.locator('#paperMultiGraph').click();await page.locator('#researchNetworkOnly').waitFor({state:'visible'});
   await page.locator('#researchNetworkSnapshot').selectOption(final.id);await page.waitForFunction(()=>!document.getElementById('researchNetworkInfo').textContent.includes('历史图谱'));
   await page.locator('.research-compare-card').first().getByRole('button',{name:'阅读原论文',exact:true}).click();await page.locator('#paperMultiGraph').click();await page.locator('#researchNetworkOnly').waitFor({state:'visible'});
   await page.locator('#researchNetworkSnapshot').selectOption(final.id);await page.waitForFunction(()=>!document.getElementById('researchNetworkDelete').disabled);await page.locator('#researchNetworkDelete').click();await page.locator('#removeSavedConfirm').click();await page.waitForFunction(()=>document.getElementById('researchReportTitle').textContent==='选择一份成果');

@@ -43,7 +43,7 @@ class HarnessConfig:
         "你是一个善于使用工具的智能体。需要实时信息、精确计算或外部数据时，"
         "请调用可用工具；否则直接、简洁地回答用户。用中文回答。"
     )
-    request_timeout: float = 90.0      # 单次请求超时（秒）
+    request_timeout: float = 90.0      # 科研单块/图谱追问含重试和 SSE 的总时限；普通聊天为 SDK 超时（秒）
     tool_timeout: float = 30.0         # 单个工具执行超时（秒）
     verbose: bool = False
     # —— "主答 + 审查改进"多模型协作 ——
@@ -60,7 +60,7 @@ class HarnessConfig:
     llm_thinking: str = "auto"              # auto|enabled|disabled；auto=仅 DeepSeek 端点注入 thinking
     llm_reasoning_effort: str = "high"      # off|low|medium|high|xhigh|max；支持范围取决于模型
     llm_max_tokens: int = 0                 # 每请求输出上限；0=不传（服务端默认；dsh 默认 256000）
-    llm_retry_max: int = 5                  # 限流/5xx/超时/断连/空响应 的重试次数（dsh normal 模式同款）
+    llm_retry_max: int = 5                  # 普通聊天重试数；科研最多额外 2 次，0 禁用全部重试与恢复
     llm_retry_backoff_initial_ms: int = 500 # 退避起始（dsh：500ms）
     llm_retry_backoff_max_ms: int = 10000   # 退避上限（dsh：10s）
 

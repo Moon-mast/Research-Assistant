@@ -20,6 +20,26 @@ def needs_ocr(page,text):
     return any(obj.get_object().get('/Subtype') in ('/Image','/Form') for obj in objects.get_object().values()) if objects else False
 
 
+def _render_scale(page, image_type, target):
+    # For a low-resolution full-page scan, render at its native sampling grid
+    # before enlarging. Still render the page, not the embedded image alone.
+    width, height = page.get_size()
+    try:
+        image = next(page.get_objects(filter=[image_type], max_depth=1), None)
+        if image is not None:
+            left, bottom, right, top = image.get_bounds()
+            if (abs(left) < 1 and abs(bottom) < 1 and
+                    abs(right-width) < 1 and abs(top-height) < 1):
+                x, y = image.get_px_size()
+                scale = x / width
+                if target / 2 <= scale < target and abs(height*scale-y) < 1:
+                    return scale
+    except (AttributeError, RuntimeError, ValueError):
+        # Older PDFium builds may not expose image geometry.
+        pass
+    return target
+
+
 class PdfOCR:
     def __init__(self,raw):
         self.raw=raw;self.document=None
@@ -33,19 +53,83 @@ class PdfOCR:
         if self.document is None:self.document=pdfium.PdfDocument(self.raw)
         page=self.document[index]
         try:
-            width,height=page.get_size();scale=min(2.8,2600/max(width,height))
-            bitmap=page.render(scale=scale)
-            try:
-                with tempfile.TemporaryDirectory(prefix='paper-ocr-') as folder:
-                    path=Path(folder)/'page.png';image=bitmap.to_pil()
-                    try:image.save(path)
-                    finally:image.close()
-                    return recognize_image(path,cancel)
-            finally:bitmap.close()
+            from PIL import Image
+            width, height = page.get_size()
+            target = min(200/72, 2600/max(width, height))
+            scale = _render_scale(page, pdfium.raw.FPDF_PAGEOBJ_IMAGE, target)
+            with tempfile.TemporaryDirectory(prefix='paper-ocr-') as folder:
+                path = Path(folder)/'page.png'
+                bitmap = page.render(scale=scale, grayscale=True)
+                try:
+                    with bitmap.to_pil() as image:
+                        if scale < target:
+                            size = (round(width*target), round(height*target))
+                            with image.resize(size, Image.Resampling.LANCZOS) as enlarged:
+                                enlarged.save(path)
+                        else:
+                            image.save(path)
+                finally:
+                    bitmap.close()
+                return recognize_image(path, cancel)
         finally:page.close()
 
 
+_HAN = re.compile(r'[\u3400-\u9fff]')
+
+
+def _line_text(words):
+    """Use horizontal gaps only within the same Windows OCR line."""
+    parts = []
+    for i, (text, x, _, height) in enumerate(words):
+        if i:
+            prev, left, span, h = words[i-1]
+            gap = x - left - span
+            # Intra-word gaps are much smaller than a space. Never concatenate
+            # bare numbers, table cells, or words across lines.
+            tight = 0 <= gap <= max(h, height)*0.18
+            split_word = (tight and re.fullmatch('[A-Za-z]+', prev) and
+                          re.fullmatch('[A-Za-z]+', text))
+            dot = tight and ((prev.endswith(('.', '．')) and text[:1].isdigit()) or
+                             (prev[-1:].isdigit() and text.startswith(('.', '．'))))
+            han = _HAN.search(prev[-1:]) and _HAN.match(text)
+            if not (split_word or dot or han or text in '，。；：！？、）】' or prev in '（【'):
+                parts.append(' ')
+        parts.append(text)
+    # Fold only an observed period between digits, never a comma or a guess.
+    return re.sub(r'(?<=\d)．(?=\d)', '.', ''.join(parts))
+
+
+def _select_result(candidates):
+    results = []
+    for candidate in candidates:
+        text = '\n'.join(_line_text(line) for line in candidate['lines']).replace('\x00', '')
+        results.append({'text': text, 'language': candidate['language'], 'engine': 'Windows OCR'})
+    usable = [r for r in results if any(c.isalnum() for c in r['text'])]
+    if not usable:
+        return results[0]
+    languages = {r['language'].split('-')[0].lower(): r for r in usable}
+    zh, en = languages.get('zh'), languages.get('en')
+    if zh:
+        # Isolated Han glyphs also occur in misread English math and citations.
+        # Prefer Chinese for coherent runs or a substantial share of Han text.
+        text = zh['text']
+        han = len(_HAN.findall(text))
+        if re.search(r'[\u3400-\u9fff]{4}', text) or han*5 >= sum(c.isalpha() for c in text) > 0:
+            return zh
+    if en and usable[0] in (zh, en):
+        def latin(result):
+            return len(re.findall(r'[A-Za-z]', result['text']))
+        # Avoid switching to a nearly empty alternate pass. If the profile
+        # is English and lost most of the text, prefer the bilingual pass.
+        if latin(en) and latin(en) >= 0.75 * max(map(latin, usable)):
+            return en
+        if zh and latin(zh) > latin(en):
+            return zh
+    return usable[0]
+
+
 def recognize_image(path,cancel=None):
+    if cancel is not None and cancel.is_set():raise RuntimeError('OCR 已取消')
     root=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent.parent))
     script=(root/'assets/windows_ocr.ps1').read_text(encoding='utf-8-sig')
     command=base64.b64encode(script.encode('utf-16le')).decode('ascii')
@@ -62,9 +146,9 @@ def recognize_image(path,cancel=None):
                 time.sleep(.1)
             output.seek(0);errors.seek(0)
             if process.returncode:raise RuntimeError(errors.read(3000).decode('utf-8',errors='replace').strip() or 'Windows OCR 启动失败')
-            result=json.loads(output.read(1000000).decode('utf-8-sig'))
-            text=re.sub(r'(?<=[\u4e00-\u9fff]) +(?=[\u4e00-\u9fff])','',result['text'].replace('\x00',''))
-            return {'text':text,'language':result['language'],'engine':'Windows OCR'}
+            if cancel is not None and cancel.is_set():raise RuntimeError('OCR 已取消')
+            result=json.loads(output.read(8_000_000).decode('utf-8-sig'))
+            return _select_result(result['candidates'])
         finally:
             if process.poll() is None:process.kill();process.wait(timeout=5)
 

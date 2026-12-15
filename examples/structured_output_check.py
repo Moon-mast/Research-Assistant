@@ -162,6 +162,27 @@ class StructuredCheck(unittest.TestCase):
         for raw in ('{"a":1,}','{"a":1,"a":2}','{"a":NaN}',"{'a':1}"):
             with self.assertRaises(ValueError):strict_json(raw)
 
+    def test_non_finite_and_unencodable_json_trigger_bounded_repair(self):
+        for raw in ('{"title":"ok","sections":[],"extra":1e999}',
+                    r'{"title":"\ud800","sections":[]}', r'{"title":"ok","sections":[],"\udfff":0}'):
+            with self.subTest(raw=raw), endpoint([raw,json.dumps(GOOD)]) as (target,calls,_):
+                state=job()
+                self.assertEqual(run(target,state),GOOD)
+                self.assertEqual(len(calls),2)
+                self.assertEqual(state['format_recoveries'],1)
+        self.assertEqual(strict_json(r'{"text":"\ud83d\ude00","n":1.25}'),{'text':'\U0001f600','n':1.25})
+
+    def test_unrelated_errors_cannot_poison_response_format_cache(self):
+        for body in ({'message':'Unknown model for requested response_format','param':'model'},
+                     {'message':'Unknown field in response_format schema','param':'response_format.json_schema.schema'},
+                     {'message':'response_format_hint is unsupported','param':'response_format_hint'}):
+            with self.subTest(body=body), endpoint([(400,body),json.dumps(GOOD)]) as (target,calls,_):
+                with self.assertRaisesRegex(StructuredOutputError,'400'):
+                    run(target,job())
+                self.assertEqual(len(calls),1)
+                self.assertEqual(run(target,job()),GOOD)
+                self.assertEqual(calls[1]['response_format'],{'type':'json_object'})
+
     def test_pipeline_preserves_completed_stage_and_reports_failed_step(self):
         from assistant_web import Bridge
         from harness.desktop import DesktopStore

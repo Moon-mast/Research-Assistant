@@ -2,7 +2,9 @@
 import collections
 import re
 
-REF=re.compile(r'(?im)^\s*(?:\d+(?:\.\d+)*[.)]?\s+)?(?:references|bibliography|参考文献)\s*[:：]?\s*$')
+from .research_identity import ARXIV, REF, STAMP, with_paper_identity
+
+CITED_ID = re.compile(rf'(?<![\w.])({ARXIV})(?:v[1-9]\d*)?(?!\w|\.\d)', re.I)
 END=re.compile(r'(?im)^\s*(?:appendix|appendices|acknowledg(?:e)?ments|附录)\b')
 
 
@@ -38,24 +40,51 @@ def references(paper):
     return result
 
 
-def citation_network(papers):
-    ids=[p['id'] for p in papers];refs={p['id']:references(p) for p in papers};edges=[]
+def _title_span(text, normalized, positions, key):
+    # Ignore PDF hyphenation/line breaks inside titles, but do not match a
+    # shorter title inside a different work (e.g. 'On Layer Normalization ...').
+    index = normalized.find(key)
+    while index >= 0:
+        start, end = positions[index], positions[index + len(key) - 1] + 1
+        before, after = text[:start].rstrip(), text[end:].lstrip()
+        if (not before or before[-1] in '.。,:;，：]）)“\"\'’' or re.search(r'\b(?:19|20)\d\d[a-z]?$', before)) and (
+                not after or after[0] in '.,;!?。。，；”\"\'’['):
+            return start, end
+        index = normalized.find(key, index + 1)
+    return None
+
+
+def _citation_edges(papers, refs):
+    titles = {p['id']: canonical(p['research_title'])[0] for p in papers}
+    counts = collections.Counter(titles.values())
     for source in papers:
-        for target in papers:
-            if source['id']==target['id']:continue
-            ident=target.get('arxiv_id','');title=target.get('metadata',{}).get('title') or target['title']
-            title_key,_=canonical(title)
-            for block in refs[source['id']]:
-                text=block['text'];match=None;kind=''
-                if ident:
-                    match=re.search(r'(?<![\d.])'+re.escape(ident)+r'(?:v\d+)?(?![\d.])',text,re.I)
-                    if match:at,end=match.span();kind='arxiv_id'
-                if not match and len(title_key)>=20:
-                    normalized,positions=canonical(text);index=normalized.find(title_key)
-                    if index>=0:at=positions[index];end=positions[index+len(title_key)-1]+1;kind='title'
-                if kind:
-                    quote=text[max(0,at-60):min(len(text),end+100)]
-                    edges.append({'source':source['id'],'target':target['id'],'page':block['page'],'block_id':block['id'],'quote':quote,'match':kind});break
+        matches = {}
+        targets = [p for p in papers if p['id'] != source['id']]
+        for block in refs[source['id']]:
+            text = block['text']
+            normalized, positions = canonical(text)
+            # Exclude margin stamps even in one-page PDFs with a bibliography.
+            clean = STAMP.sub(lambda m: ' ' * len(m[0]), text)
+            cited = {m[1]: m.span() for m in CITED_ID.finditer(clean)}
+            for target in targets:
+                tid = target['id']
+                span = cited.get(target.get('arxiv_id'))
+                kind = 'arxiv_id'
+                key = titles[tid]
+                if not span and tid not in matches and len(key) >= 16 and counts[key] == 1:
+                    span = _title_span(text, normalized, positions, key)
+                    kind = 'title'
+                if span:
+                    start, end = span
+                    matches[tid] = {'source': source['id'], 'target': tid, 'page': block['page'],
+                                    'block_id': block['id'], 'quote': text[max(0, start-60):end+100], 'match': kind}
+        yield from matches.values()
+
+
+def citation_network(papers):
+    papers = [with_paper_identity(p) for p in papers]
+    ids=[p['id'] for p in papers];refs={p['id']:references(p) for p in papers}
+    edges = list(_citation_edges(papers, refs))
     following={i:set() for i in ids};incoming={i:set() for i in ids}
     for edge in edges:following[edge['source']].add(edge['target']);incoming[edge['target']].add(edge['source'])
     n=len(ids);rank={i:1/max(1,n) for i in ids}
@@ -90,8 +119,7 @@ def citation_network(papers):
         ident=p['id'];indegree=len(incoming[ident]);outdegree=len(following[ident])
         role='局部核心候选' if ident in candidates else '局部叶节点' if not indegree and outdegree else '孤立／未匹配' if not indegree and not outdegree else '网络内部节点'
         graph=p.get('graph') or {}
-        label=p.get('metadata',{}).get('title','').strip()
-        if len(label)<8 or label.casefold() in ('untitled','untitled document','microsoft word'):label=p['title']
+        label=p['research_title']
         nodes.append({'id':ident,'number':index,'label':label,'year':year_of(p),'rank':rank[ident],
             'in_degree':indegree,'out_degree':outdegree,'betweenness':between[ident],'role':role,'has_references':bool(refs[ident]),
             'concepts_stale':bool(graph.get('summary_stale')),'concepts':graph.get('nodes',[])[:20],'summary':graph.get('summary',[])})

@@ -142,3 +142,8 @@ models/
 
 # Generated presentation, document and video deliverables
 output/
+
+# Local agent and deployment state; never ship this as application source.
+.zcode/plans/
+.zcode-site/
+.zcode-site.json

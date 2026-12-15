@@ -1,5 +1,23 @@
 # Research-Assistant · 科研小助手
 
+## 0.16.0 · Windows 桌面版（2026-12-15）
+
+[下载 Windows x64 版](https://github.com/Moon-mast/Research-Assistant/releases/tag/0.16.0) · 需要 WebView2。新版首页可直接打开论文库、论文精读和多篇图谱。升级前请关闭旧版并备份程序旁的 `data/` 目录，模型权重和密钥不随程序分发。
+
+[公开交互演示](https://research-evidence-tkm4.zai.site) · [操作与验收指南](docs/reader-upgrade.md) · [27 份 PDF 实测](docs/contest-corpus.md)
+
+网页使用自制示例文献和本地计算展示检索、引句、引用关系、对比及图表，不接入桌面文件或付费模型。真实 PDF 处理、模型推理和写作工作流请使用 Windows 桌面端。
+
+**桌面架构**：WebView2 离线页面 → Python Bridge → 论文库、混合检索和可恢复科研任务 → 本机或用户配置的兼容模型 → 引句检查与 PDF / Word 导出。源码环境建议 Python 3.12，安装 `requirements-desktop.txt`，启动 `assistant_web.py`。请勿公开 `.env`、本地论文库、访问凭据或模型权重。
+
+- 论文库：选择来源论文后展开「参考文献提取与核验」，只将确认可公开的题名或编号发送给 Crossref / arXiv。勾选核验成功的 arXiv 项后可批量入库。按顺序勾选两篇即可比较版本差异。
+- 发现与下载：科研雷达默认关闭，可按日或按周刷新公开主题；只在应用运行期间检查，不自动下载。数据图表支持柱状、折线和定量图注。公式提供原图和 LaTeX 候选，专业引擎需要单独安装。
+
+
+- 在「论文理解图 → 目录与正文」划选原文，点击「翻译」「AI 解释」或直接提问。可连续追问、回到引句、清除本篇记录。双栏按段落双向同步，点击「翻译本页」才翻译缺失段。支持本机术语库、数值疑点定位及单页版面检查。
+- 在「科研助手 → 科研任务」中，论文问答、学术事实核验及多篇对比可以先在本机预览检索证据。协作研究可按证据补检或退回修订。查看成果时可点击「对照本地原文复核」。
+- 以上功能已纳入 0.16.0；旧版 0.15.3 不包含本次改动。详见[研究工作流](docs/research-workflows.md)与[增量开发和隔离验证](docs/reader-upgrade.md)。
+
 ## 0.15.3：翻译段落对齐与自动恢复
 
 - 译文优先按原文标识对齐，同一原文拆成多段译文时自动合并。
@@ -53,7 +71,7 @@
 
 使用「模型接入」中的 OpenAI 兼容 API 和模型，独立于 Codex 账号登录。导入只在本地解析，点击生成/提问才把相应文本发送到已配置服务。生成逐块请求，单次最多提取 4 个关键节点；支持最大 50 MB、120 页、168000 文本字符及 24 个分析分块，超过限制明确报错，不静默截断全文。扫描版需先 OCR；混合 PDF 会标注未提取文本的页面。
 
-取消会等待当前网络请求结束，结束后不提交新图谱；生成失败保留旧图谱。首次生成需要配置服务与网络，结果和原 PDF 可以在本地重新打开。第一版采用带证据的结构化抽取和一跳问答，没有实现向量检索/多篇 GraphRAG 或公式语义解析。
+取消时会等待当前操作结束，生成失败保留旧图谱。首次生成需要配置模型，结果和原 PDF 可以在本地重新打开。图谱节点追问沿用带证据的结构化抽取和一跳问答。混合检索的入口在科研任务中。
 
 验证：`python -B examples/paper_workspace_check.py`、`node examples/paper_workspace_ui_check.cjs`。使用真实 PDF、真实 Python Bridge/SDK、本地模型服务测试导入、生成、证据、问答、修正及重启恢复；不代表真实云模型的科学内容准确率已验收。
 
@@ -125,7 +143,7 @@ Codex 使用本应用数据目录下独立的 `codex/`，不会读取或迁移�
 
 ## 原生科研助手（0.15.0）
 
-侧栏「科研助手」独立于技能系统，复用论文理解图的论文库。在论文库勾选文献，进入科研任务选择工作流、页码、问题和输出语言，先估算请求次数，再生成成果。成果文档支持原文证据定位、PDF/Word 另存为、打开导出文件和删除本地成果。扫描件先 OCR；向量嵌入、精确公式/表格识别未集成，界面明确说明。
+侧栏「科研助手」复用论文理解图的论文库。勾选文献，进入科研任务选择工作流、页码、问题和输出语言，先估算请求次数，再生成成果。成果支持原文证据定位、PDF/Word 另存为、打开导出文件和删除本地成果。扫描页可用 Windows OCR。检索结合 BM25、子词向量、本地 LSA 和特征重排。公式及表格的版面还原需对照 PDF 确认。
 
 - 批量 PDF 入库、字节去重、arXiv 版本与近似文本候选，不自动覆盖或删除。
 - 总结、结构解析、词项检索问答、多篇对照表、分块翻译/中英对照、综述、未来方向和写作框架。
@@ -196,7 +214,7 @@ cd "D:\my harness"
 
 # 1) 建虚拟环境并安装依赖（仅首次）
 py -3.12 -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m pip install -r requirements-desktop.txt
 
 # 2) 选厂商、只填密钥（cc-switch 式预设，自动写 .env，无需手动编辑）
 #    命令行向导：
@@ -210,7 +228,7 @@ py -3.12 -m venv .venv
 
 # 4) 启动交互界面
 #    科研小助手桌面版（推荐；首次需装 pywebview，或直接双击 run-assistant.bat）：
-.venv\Scripts\pip install pywebview pypdf
+.venv\Scripts\python -m pip install -r requirements-desktop.txt
 .venv\Scripts\pythonw assistant_web.py
 #    命令行版：
 .venv\Scripts\python -m harness.cli
@@ -505,12 +523,12 @@ answer = agent.run("茅台今天多少钱？")                   # 完整跑完�
 
 ## 设计说明与当前边界
 
-- 核心循环走**非流式**请求，跨兼容厂商最稳（流式是明确的后续增强点，见下）。
+- 普通聊天可流式输出；科研结构化任务先缓冲并校验完成结果。
 - 对话历史保存在 `Agent.messages`，连续 `run()` 即多轮对话；`/clear` 或 `agent.reset()` 重开。
 - 工具出错（参数校验失败 / 运行时异常 / 超时 / 未知工具名）不会中断循环，而是作为 `tool` 消息回传，模型可据此自我纠正。
 
 已知边界（欢迎在此基础上扩展）：
-- 尚未实现：流式输出、并行工具回调展示、`async` 版 `Agent`、多 agent 协作。
+- 通用对话支持主答与审查，科研工作区另有分角色协作；两者不等同于独立异构模型集群。
 - 多轮会话的旧轮压缩已内置（见「上下文压缩」一节），默认开启；要观察/关闭可调 `CONTEXT_*`。
 - 个别「兼容」端点的推理类模型（如部分 reasoner）返回结构特殊，可能需在 `client.py` 里微调。
 
@@ -526,7 +544,7 @@ Python 侧复用本 harness，是一个**真能干活**的桌面研究助理：
 - 多模型协作：主答 + 审查改进（设置里勾选开启）。
 
 ```bash
-.venv\Scripts\pip install pywebview pypdf     # 首次（用 Edge WebView2，Win11 自带运行库）
+.venv\Scripts\python -m pip install -r requirements-desktop.txt     # 首次（用 Edge WebView2，Win11 自带运行库）
 .venv\Scripts\pythonw assistant_web.py        # 或双击 run-assistant.bat
 ```
 纯浏览器打开 `assets/assistant_ui.html` 可预览界面（演示模式，不连模型）。
