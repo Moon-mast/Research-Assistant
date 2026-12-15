@@ -6,13 +6,15 @@
 # 说明：需要机器上装有 WebView2 Runtime（Win10/11 一般自带）；pythonnet/pywebview
 #       的模块、程序集由 pyinstaller-hooks-contrib 的 hook-webview/hook-clr 自动带入。
 #       skills/ 与 galaxy-main/ 作为数据文件捆绑（_MEIPASS 下解出同路径），
-#       保证 research-assistant / galaxy-ui 技能开箱即用。
+#       科研助手为原生侧栏模块，galaxy-ui 技能仍随包提供。
 
 import os
 import ssl
+import runpy
 
 block_cipher = None
 ROOT = os.path.dirname(os.path.abspath(SPEC))
+runpy.run_path(os.path.join(ROOT, "scripts", "embed_ui_vendor.py"))
 
 
 def tree(src_root, dest_root):
@@ -28,11 +30,13 @@ def tree(src_root, dest_root):
 datas = [
     (os.path.join(ROOT, "assets", "assistant_ui.html"), "assets"),
     (os.path.join(ROOT, "assets", "assistant.ico"), "assets"),
+    (os.path.join(ROOT, "assets", "windows_ocr.ps1"), "assets"),
 ]
 # 部分 Python 发行版的 ssl 模块依赖附加 PEM；冻结后仍须保留该资源。
 ssl_resource = os.path.join(os.path.dirname(ssl.__file__), "codex-rejected-cas.pem")
 if os.path.isfile(ssl_resource):
     datas.append((ssl_resource, "."))
+datas += tree("assets/vendor", "assets/vendor")
 datas += tree("skills", "skills")
 datas += tree("galaxy-main", "galaxy-main")
 

@@ -30,6 +30,7 @@ class FolderWorkspace:
 
     def __init__(self, root: str | Path | None = None):
         self._root: Path | None = None
+        self.allow_external = False
         if root is not None:
             self.set_root(root)
 
@@ -49,12 +50,16 @@ class FolderWorkspace:
 
     # ---- 内部：解析并守住边界 ----
     def _resolve(self, raw: str) -> Path:
+        if self.allow_external and Path(raw).expanduser().is_absolute():
+            return Path(raw).expanduser().resolve(strict=False)
         if self._root is None:
             raise ValueError(NO_FOLDER_HINT)
         p = Path(raw).expanduser()
         if not p.is_absolute():
             p = self._root / p
         target = p.resolve(strict=False)
+        if self.allow_external:
+            return target
         try:
             target.relative_to(self._root)
         except ValueError:
