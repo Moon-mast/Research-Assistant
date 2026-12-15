@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>科研小助手 · 城市绿地与热环境</title>
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="corpus.js"></script>
+  <script defer src="engine.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="top"><div class="wrap bar">
+    <div class="brand"><img src="mark.svg" alt="" width="36" height="36">科研小助手<span>互动演示</span></div>
+    <nav aria-label="科研工具">
+      <button data-view="search" aria-current="page"><i data-icon="search"></i>证据检索</button>
+      <button data-view="graph"><i data-icon="graph"></i>关系图谱</button>
+      <button data-view="compare"><i data-icon="split"></i>文献对比</button>
+      <button data-view="chart"><i data-icon="chart"></i>数据图表</button>
+    </nav>
+    <div class="tools"><span class="status">本地计算</span><button id="help" class="icon-btn" aria-label="演示说明" title="演示说明"><i data-icon="help"></i></button></div>
+  </div></header>
+  <main class="wrap">
+    <noscript>此演示需要启用 JavaScript，所有计算仅在当前页面内进行。</noscript>
+    <section id="search">
+      <div class="hero">
+        <div class="kicker"><i data-icon="books"></i>专题文献库 <span>/</span> 自制示例 · 6 篇</div>
+        <h1>城市绿地与热环境</h1>
+        <form id="query-form" autocomplete="off" role="search">
+          <select aria-label="检索范围" id="scope"><option value="">全部文献</option></select>
+          <input type="search" id="query" aria-label="检索问题" placeholder="输入问题或关键词，查找原文证据" maxlength="120" required spellcheck="false" value="树冠覆盖率如何影响街道降温？">
+          <button class="primary" type="submit"><i data-icon="search"></i>检索</button>
+        </form>
+        <div class="suggest"><span>试一试</span><button>水体在夜间也能降温吗？</button><button>屋顶地表温度</button><button>树冠研究有哪些局限？</button></div>
+      </div>
+      <div class="grid evidence">
+        <div><div class="row heading"><h2>检索证据 <span id="count" aria-live="polite"></span></h2><span class="small"><i data-icon="sort"></i>按相关性排序</span></div>
+          <div id="hits"></div>
+        </div>
+        <aside class="panel" id="reader" aria-label="原文核对" tabindex="-1"></aside>
+      </div>
+    </section>
+    <section id="graph" hidden>
+      <div class="intro"><h1>关系图谱</h1><p>箭头从引用文献指向被引文献。选择节点查看相邻研究，选择连线核对出处。</p></div>
+      <div class="grid network">
+        <div class="panel"><div class="row panel-head"><h2><i data-icon="graph"></i>示例引文网络</h2><span id="graph-count" class="small"></span></div>
+          <div id="map"></div><div class="legend"><span>当前文献</span><span>直接关联</span><span>其他文献</span></div>
+        </div>
+        <aside id="connections" class="panel"></aside>
+      </div>
+    </section>
+    <section id="compare" hidden>
+      <div class="intro"><h1>文献对比</h1><p>按示例原文的章节并排对照。切换任一文献，即时检查指标是否一致。</p></div>
+      <div class="panel pair">
+        <div class="choices"><label>文献 A<select id="first"></select></label><button id="swap" class="icon-btn" aria-label="交换两篇文献" title="交换两篇文献"><i data-icon="swap"></i></button><label>文献 B<select id="second"></select></label></div>
+        <div id="comparison"></div>
+      </div>
+    </section>
+    <section id="chart" hidden>
+      <div class="intro"><h1>数据图表</h1><p>编辑数字或粘贴 CSV，按行等权计算描述统计并生成定量图注。输入只留在当前页面。</p></div>
+      <div class="grid plotting">
+        <div class="panel editor">
+          <div class="row"><h2><i data-icon="table"></i>CSV 数据</h2><button id="restore" class="link"><i data-icon="reset"></i>恢复示例</button></div>
+          <p id="origin"></p>
+          <textarea id="csv" aria-label="CSV 数据" maxlength="12000" spellcheck="false" autocomplete="off" autocorrect="off" wrap="off"></textarea>
+          <div id="csv-error" role="alert"></div>
+          <p class="small">第一行为表头，英文逗号分隔。首列为递增的数字横轴，其他列为数值。2–6 列，2–200 行，不含引号、公式或空值。</p>
+          <label>纵轴指标<select id="metric"></select></label>
+          <button class="primary" id="compute"><i data-icon="chart"></i>重新计算</button>
+        </div>
+        <div class="panel output">
+          <div class="row"><h2>统计与图注</h2><div class="switch"><button data-chart="line" aria-pressed="true">折线图</button><button data-chart="bar" aria-pressed="false">柱状图</button></div></div>
+          <div id="plot"></div>
+        </div>
+      </div>
+    </section>
+    <footer><span>科研小助手 · 隔离演示</span><span>文献与实验数据均为虚构示例，检索、引句核对与统计在本页实算。</span></footer>
+  </main>
+  <dialog id="source" aria-label="原文核对"><button id="back" class="link"><i data-icon="close"></i>关闭原文</button></dialog>
+  <dialog id="guide" aria-labelledby="guide-title">
+    <div class="row"><h2 id="guide-title">关于这次演示</h2><button class="icon-btn" id="close" aria-label="关闭"><i data-icon="close"></i></button></div>
+    <p>这是一个独立的浏览器实验台，不连接桌面应用、外部网络或模型。无需账号和密钥，不上传文件，不保存历史。刷新页面即可重置。</p>
+    <h3>哪些是示例？</h3><p>六篇教学短文、页码、实验、引文关系与初始 CSV 均为自制虚构内容。页码是短文内部分页，不对应真实出版物。请勿作为科研结论引用。</p>
+    <h3>哪些是实时计算？</h3><p>检索使用中文相邻双字、数字、少量同义词和词频权重，结合标题、章节进行句子排序。每篇取最相关的一句，不由大模型生成答案。文字匹配不保证切题。</p>
+    <p>引句按文献、页码及字符区间逐字比对，只核对出处，不核验事实。图谱从正文编号提取有向引用；对比按预设指标名称和章节排列；图注按当前表格套用统计模板，不做因果推断。</p>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,87 @@
+const {run,waitForResult}=require('./reader_test_helper.cjs');
+const assert=require('node:assert/strict');
+const path=require('node:path');
+run(async({page,rpc,id,open,select,root,url})=>{
+  const sent=[];
+  page.on('request',r=>{if(r.url().endsWith('/bridge/paper_read'))sent.push(r.postDataJSON());});
+  await open();
+  // Real mouse drag, including a reference whose source has spaces.
+  const coords=await id('paperBody').evaluate(el=>{
+    const range=document.createRange();range.selectNodeContents(el);
+    const rects=range.getClientRects(),a=rects[0],b=rects[rects.length-1];
+    return [a.left+1,a.top+5,b.right-2,b.top+6];
+  });
+  await page.mouse.move(coords[0],coords[1]);await page.mouse.down();
+  await page.mouse.move(coords[2],coords[3],{steps:12});await page.mouse.up();
+  await id('readAssist').waitFor();
+  assert.equal(sent.length,0);
+  await select('evidence [ 1] and unavailable source');
+  assert.equal(sent.length,0);
+  await id('readTranslate').evaluate(b=>{b.click();b.click();});
+  await id('readLog').getByText(/测试译文/).waitFor();
+  assert.equal(sent.length,1);
+  assert.equal(sent[0][1].text,'evidence [ 1] and unavailable source');
+  assert.equal(sent[0][1].block_ids[0],'p1b1');
+  await id('readLog').getByText('复制').click();
+  assert.match(await page.evaluate(()=>navigator.clipboard.readText()),/测试译文/);
+  await id('readExplain').click();
+  await id('readLog').getByText(/测试回答 · 上下文 0/).waitFor();
+  await id('readPrompt').fill('这个证据是什么？');await id('readPrompt').press('Enter');
+  await id('readLog').getByText(/测试回答 · 上下文 1/).waitFor();
+  await id('readPrompt').fill('insufficient fixture');await id('readAsk').click();
+  await id('readLog').getByText(/当前选段证据不足/).waitFor();
+  await id('readOrigin').click();
+  assert.equal(await page.evaluate(()=>window.getSelection().toString()),'evidence [ 1] and unavailable source');
+  await page.screenshot({path:path.join(root,'build/reader-tests/selection.png')});
+  await id('readPrompt').fill('slow fixture');await id('readAsk').click();
+  await select('Introduction');
+  await page.waitForFunction(()=>document.getElementById('paperStatus').textContent.includes('选区已变化'));
+  assert.equal(await id('readLog').innerText(),'');
+  await id('readPrompt').fill('slow fixture');await id('readAsk').click();await id('paperCancel').click();
+  await id('paperStatus').filter({hasText:'已取消阅读'}).waitFor();
+  await id('readHistory').filter({hasText:'断点'}).waitFor();await id('readHistory').click();
+  await id('readHistoryList').getByText(/继续 ·/).click();
+  await id('readLog').getByText(/测试回答/).waitFor();
+  await id('paperNext').click();assert.ok(await id('readAssist').isHidden());
+  await page.setViewportSize({width:420,height:820});
+  await select('Multi-Head Attention');
+  await id('readTranslate').click();await id('readLog').getByText(/测试译文/).waitFor();
+  for (const area of ['#maskPapers .gx-panel','#paperReading','#readAssist']){
+    assert.ok(await page.locator(area).evaluate(el=>el.scrollWidth<=el.clientWidth+1),area);
+  }
+  await page.screenshot({path:path.join(root,'build/reader-tests/selection-mobile.png')});
+  await id('readHistory').click();await id('readHistoryList').getByText(/第 1 页 · 这个证据/).click();
+  await id('readLog').getByText(/测试回答 · 上下文 1/).waitFor();
+  const fixture=await (await fetch(url+'/fixture')).json();
+  const other=await rpc('paper_import',path.join(path.dirname(fixture.text),'GraphWidget.pdf'));
+  await page.evaluate(()=>window.paperWorkspace.open(document.querySelector('#paperLibrary').value));
+  await id('paperReadMode').click();await select('Introduction');
+  const submitted=page.waitForResponse(r=>r.url().endsWith('/bridge/paper_read'));
+  await id('readPrompt').fill('slow fixture');await id('readAsk').click();
+  const last=await (await submitted).json();assert.ok(last.ok,last.msg);
+  await id('paperLibrary').selectOption(other.id);await id('paperTitle').filter({hasText:'GraphWidget'}).waitFor();
+  await id('paperReadMode').click();
+  const {job:completed}=await waitForResult(()=>rpc('paper_job',last.job_id),
+    r=>r.ok&&!['running','cancelling'].includes(r.job.status));
+  assert.equal(completed.status,'completed',completed.error);
+  const history=await rpc('paper_read_history',sent[0][0],sent[0][1].revision);
+  assert.ok(history.turns.length>=6);
+  assert.ok(history.turns.find(t=>t.id===completed.result.id));
+  assert.equal(await id('readLog').innerText(),'');
+  assert.ok(await id('readAssist').isHidden());
+  // This bridge owns the disposable fixture's config only.
+  const cleared=await rpc('clear_saved_api');
+  assert.ok(cleared.ok,cleared.msg);
+  const count=sent.length;
+  await id('paperLibrary').selectOption(sent[0][0]);
+  await id('paperTitle').filter({hasText:'Reader'}).waitFor();
+  await id('paperReadMode').click();await select('Introduction');
+  await id('readAssist').filter({hasText:'尚未配置模型'}).waitFor();
+  await id('readExplain').click();
+  await id('readAssist').filter({hasText:'选段未发送'}).waitFor();
+  await id('readParallel').click();
+  await id('readCache').filter({hasText:'尚未配置模型'}).waitFor();
+  assert.equal(await id('readTranslatePage').isDisabled(),true);
+  assert.equal(sent.length,count);
+  console.log('PASS reader: real drag, offsets, consent, double submit, clipboard, contextual Q&A, cancellation/resume, stale results, mobile, history, paper switch, unconfigured model');
+}).catch(e=>{console.error(e);process.exitCode=1;});
